@@ -3,6 +3,11 @@
 All notable changes to ReelForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-19
+
+### Changed
+- Updated dependencies: security fixes (egui/eframe 0.32, serde_json, url, quick-xml; yanked crates replaced). No change in how ReelForge works.
+
 ## [1.1.0] - 2026-11-24
 
 ### Added

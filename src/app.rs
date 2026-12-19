@@ -564,7 +564,7 @@ impl App {
                         let inbox = self.frame_inbox.clone();
                         let ctx = self.ctx.clone();
                         std::thread::spawn(move || {
-                            let img = engine::grab_frame(&path, t, 640, &filters).unwrap_or_else(|| egui::ColorImage::new([16, 9], Color32::BLACK));
+                            let img = engine::grab_frame(&path, t, 640, &filters).unwrap_or_else(|| egui::ColorImage::filled([16, 9], Color32::BLACK));
                             inbox.lock().unwrap().push((id, img));
                             ctx.request_repaint();
                         });
@@ -918,7 +918,7 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let window_open = self.show_picker || self.show_customize || self.show_options || self.edit_task.is_some() || self.log_task.is_some() || self.show_about;
         if window_open {
-            let popup = ctx.memory(|m| m.any_popup_open());
+            let popup = egui::Popup::is_any_open(ctx);
             if !popup && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if self.show_about {
                     self.show_about = false;
@@ -938,7 +938,7 @@ impl App {
             return;
         }
         // Typing in a box or choosing from an open drop-down: the keys belong there.
-        if ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
+        if ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let (up, down, del, enter, open, all) = ctx.input_mut(|i| {
@@ -1536,30 +1536,30 @@ impl App {
                 row.context_menu(|ui| {
                     if ui.button("✂  Edit…").clicked() {
                         edit = Some(t.id);
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("▶  Play the original").clicked() {
                         open_path(&t.path);
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("📂  Show the original in its folder").clicked() {
                         reveal(&t.path);
-                        ui.close_menu();
+                        ui.close();
                     }
                     if let (Status::Done, Some(o)) = (t.status, &t.output) {
                         if ui.button("📂  Show the converted file").clicked() {
                             reveal(o);
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                     if t.result.is_some() && ui.button("📄  Conversion log").clicked() {
                         log = Some(t.id);
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui.add_enabled(t.job.is_none() && t.status != Status::Running, egui::Button::new("✖  Remove from the list")).clicked() {
                         remove = Some(t.id);
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
                 ui.add_space(4.0);
