@@ -18,7 +18,30 @@ const MEDIA_EXT: &[&str] = &[
 ];
 
 const SUBTITLE_EXT: &[&str] = &["srt", "ass", "ssa", "vtt"];
-const TITLE: &str = "ReelForge – Video & Audio Converter";
+const TITLE: &str = "ReelForge – Convert, Cut & Edit Tracks";
+
+mod cut_view;
+mod jobs_view;
+mod tracks_view;
+
+/// The three parts of the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Workspace {
+    Convert,
+    Cut,
+    Tracks,
+}
+
+/// How the window starts (command line).
+#[derive(Clone, Debug, Default)]
+pub struct Start {
+    /// convert, cut, tracks, split or join.
+    pub view: String,
+    /// Open Cut and Tracks with the invented sample clip.
+    pub demo: bool,
+    /// Light theme.
+    pub light: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Status {
@@ -129,6 +152,17 @@ pub struct App {
     auto_convert: u8,
     /// Bring the selected row into view (after ↑ / ↓).
     scroll_to_selected: bool,
+    workspace: Workspace,
+    cut: cut_view::CutState,
+    tracks: tracks_view::TracksState,
+    /// Jobs of the Cut and Tracks workspaces.
+    ops: crate::ops::OpQueue,
+    /// Jobs waiting for "replace or new name?".
+    confirm: Option<jobs_view::Confirm>,
+    /// The job whose log is open.
+    op_log: Option<u64>,
+    /// `--demo`: Cut and Tracks show the invented sample clip.
+    demo: bool,
 }
 
 fn open_path(p: &Path) {
@@ -313,8 +347,50 @@ fn status_chip(ui: &mut egui::Ui, text: String, col: Color32) -> egui::Response 
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
-        Self::build(&cc.egui_ctx, screenshot, true)
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start: Start) -> Self {
+        let mut app = Self::build(&cc.egui_ctx, screenshot, true);
+        if start.demo && app.persist {
+            // The demo never reads or changes the real settings.
+            app.persist = false;
+            app.settings = Settings::for_screenshot();
+            app.apply_theme(&cc.egui_ctx);
+        }
+        app.apply_start(start);
+        app
+    }
+
+    fn apply_start(&mut self, start: Start) {
+        if start.light {
+            self.settings.dark = false;
+            self.apply_theme(&self.ctx.clone());
+        }
+        self.workspace = match start.view.as_str() {
+            "cut" => Workspace::Cut,
+            "tracks" | "mux" | "split" | "join" => Workspace::Tracks,
+            _ => Workspace::Convert,
+        };
+        match start.view.as_str() {
+            "split" => self.tracks.tab = tracks_view::TracksTab::Split,
+            "join" => self.tracks.tab = tracks_view::TracksTab::Join,
+            _ => {}
+        }
+        if start.demo {
+            self.demo = true;
+            self.load_demo();
+        }
+    }
+
+    /// Files from the command line go to the workspace that is open.
+    pub fn open_files(&mut self, files: Vec<PathBuf>) {
+        match self.workspace {
+            Workspace::Convert => self.add_files(files),
+            Workspace::Cut => {
+                if let Some(f) = files.into_iter().next() {
+                    self.open_cut(f);
+                }
+            }
+            Workspace::Tracks => self.tracks_drop(files),
+        }
     }
 
     /// `live` false (tests): no graphics-card check, no FFmpeg, nothing saved.
@@ -376,6 +452,13 @@ impl App {
             wait_frames: 0,
             auto_convert: 0,
             scroll_to_selected: false,
+            workspace: Workspace::Convert,
+            cut: cut_view::CutState::default(),
+            tracks: tracks_view::TracksState::default(),
+            ops: crate::ops::OpQueue::default(),
+            confirm: None,
+            op_log: None,
+            demo: false,
         };
         app.apply_theme(ctx);
         let mut app = app;
@@ -916,6 +999,12 @@ impl App {
     /// Keyboard: Esc closes the open window; in the file list ↑ ↓ move the
     /// selection, Delete removes, Enter edits, Ctrl+O adds files, Ctrl+A ticks all.
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.confirm.is_some() {
+            return;
+        }
+        if self.workspace != Workspace::Convert && !(self.show_options || self.show_about || self.op_log.is_some() || self.show_picker || self.show_customize) {
+            return;
+        }
         let window_open = self.show_picker || self.show_customize || self.show_options || self.edit_task.is_some() || self.log_task.is_some() || self.show_about;
         if window_open {
             let popup = egui::Popup::is_any_open(ctx);
@@ -1000,7 +1089,24 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             ui.label(RichText::new("⚡ ReelForge").size(20.0).strong().color(ACCENT));
-            ui.add_space(14.0);
+            ui.add_space(10.0);
+            self.workspace_tabs(ui);
+            ui.add_space(10.0);
+            if self.workspace != Workspace::Convert {
+                match self.workspace {
+                    Workspace::Cut => self.cut_toolbar(ui),
+                    _ => self.tracks_toolbar(ui),
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("?").on_hover_text("About").clicked() {
+                        self.show_about = true;
+                    }
+                    if ui.button("⚙").on_hover_text("Options").clicked() {
+                        self.show_options = true;
+                    }
+                });
+                return;
+            }
             let big = |t: &str| egui::Button::new(RichText::new(t).size(14.0)).min_size(egui::vec2(0.0, 32.0));
             if ui.add(big("➕  Add files")).on_hover_text("Load video or audio files (Ctrl+O)").clicked() {
                 self.pick_files();
@@ -2431,14 +2537,15 @@ impl App {
         let mut open = self.show_about;
         egui::Window::new("About ReelForge").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(RichText::new(concat!("⚡ ReelForge ", env!("CARGO_PKG_VERSION"))).size(18.0).strong());
-            ui.label("Fast video & audio converter with graphics-card acceleration.");
+            ui.label("Fast video & audio converter with graphics-card acceleration, lossless cutter and track editor.");
             ui.label(format!("{} conversion profiles in {} categories.", self.library.len(), CATEGORIES.len() - 1));
             let engine_line = match engine::ffmpeg_path() {
                 Some(p) => format!("Engine: FFmpeg at {}", p.display()),
                 None => "Engine: FFmpeg not found".into(),
             };
             bidi::body(ui, &engine_line);
-            ui.label(RichText::new("Keys: Ctrl+O add files · ↑ ↓ select · Enter edit · Delete remove · Ctrl+A tick all · Esc close").weak().size(11.0));
+            ui.label(RichText::new("Convert: Ctrl+O add files · ↑ ↓ select · Enter edit · Delete remove · Ctrl+A tick all · Esc close").weak().size(11.0));
+            ui.label(RichText::new(cut_view::KEYS_HELP).weak().size(11.0));
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Developed by");
@@ -2488,7 +2595,7 @@ impl App {
                 self.wait_frames = 0;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
-        } else if self.frames + 1 == 120 && !gpu_ready && self.wait_frames < 6000 {
+        } else if self.frames + 1 == 120 && (!gpu_ready || !self.view_ready()) && self.wait_frames < 6000 {
             self.wait_frames += 1;
             std::thread::sleep(std::time::Duration::from_millis(5));
         } else {
@@ -2696,21 +2803,45 @@ impl App {
     /// One frame of the whole window.
     fn ui(&mut self, ctx: &egui::Context) {
         self.poll();
+        self.poll_work();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
-            self.add_paths(dropped);
+            match self.workspace {
+                Workspace::Convert => self.add_paths(dropped),
+                Workspace::Cut => {
+                    if let Some(f) = dropped.into_iter().find(|p| p.is_file()) {
+                        self.open_cut(f);
+                    }
+                }
+                Workspace::Tracks => self.tracks_drop(dropped),
+            }
         }
         self.shortcuts(ctx);
-        if self.selected.is_some() && self.preview_key.is_none() {
+        if self.workspace == Workspace::Convert && self.selected.is_some() && self.preview_key.is_none() {
             self.request_preview();
         }
 
         egui::TopBottomPanel::top("toolbar").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 8))).show(ctx, |ui| self.toolbar(ui));
-        egui::TopBottomPanel::bottom("output").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 4))).show(ctx, |ui| self.bottom_bar(ui));
-        egui::SidePanel::right("preview").resizable(true).default_width(360.0).min_width(280.0).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| self.preview_panel(ui));
-        });
-        egui::CentralPanel::default().show(ctx, |ui| self.task_list(ui));
+        match self.workspace {
+            Workspace::Convert => {
+                egui::TopBottomPanel::bottom("output").frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 4))).show(ctx, |ui| self.bottom_bar(ui));
+                egui::SidePanel::right("preview").resizable(true).default_width(360.0).min_width(280.0).show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.preview_panel(ui));
+                });
+                egui::CentralPanel::default().show(ctx, |ui| self.task_list(ui));
+            }
+            Workspace::Cut => {
+                self.cut_keys(ctx);
+                self.jobs_panel(ctx);
+                self.cut_ui(ctx);
+            }
+            Workspace::Tracks => {
+                self.jobs_panel(ctx);
+                self.tracks_ui(ctx);
+            }
+        }
+        self.confirm_window(ctx);
+        self.op_log_window(ctx);
 
         if self.show_picker {
             self.picker_window(ctx);
@@ -2726,7 +2857,7 @@ impl App {
         if self.show_about {
             self.about_window(ctx);
         }
-        if self.converting || self.preview_busy {
+        if self.converting || self.preview_busy || self.ops.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         // Progress in the window title, so it shows on the taskbar too.
@@ -2749,6 +2880,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ops.cancel_all();
+        if let Some(mut p) = self.cut.playback.take() {
+            p.stop();
+        }
         for t in &self.tasks {
             if let Some(j) = &t.job {
                 j.cancel();
@@ -3191,5 +3326,183 @@ mod tests {
         let m = app.batch_stats();
         assert_eq!(m.done, 1);
         assert_eq!((m.in_bytes, m.out_bytes), (150_000_000, 10_000_000));
+    }
+
+    // ------------------------------------------------------------ Cut and Tracks
+
+    fn shift(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT }
+    }
+
+    fn film() -> (crate::media::Details, crate::media::PacketIndex) {
+        use crate::media::{Chapter, Details, Kind, PacketIndex, Stream};
+        let st = |index: usize, kind: Kind, codec: &str| Stream { index, kind, codec: codec.into(), ..Default::default() };
+        let d = Details {
+            ok: true,
+            duration: 60.0,
+            size: 30_000_000,
+            format: "matroska,webm".into(),
+            streams: vec![
+                Stream { width: 1920, height: 1080, fps: 25.0, delay: 2, profile: "High".into(), pix_fmt: "yuv420p".into(), default: true, ..st(0, Kind::Video, "h264") },
+                Stream { lang: "eng".into(), channels: 2, sample_rate: 48000, default: true, ..st(1, Kind::Audio, "aac") },
+                Stream { lang: "ckb".into(), title: "دەنگی کوردی".into(), channels: 6, sample_rate: 48000, ..st(2, Kind::Audio, "ac3") },
+                Stream { lang: "ckb".into(), title: "ژێرنووسی کوردی".into(), forced: true, ..st(3, Kind::Subtitle, "subrip") },
+                st(4, Kind::Subtitle, "hdmv_pgs_subtitle"),
+                Stream { filename: "font.ttf".into(), mimetype: "font/ttf".into(), ..st(5, Kind::Attachment, "ttf") },
+            ],
+            chapters: vec![Chapter { start: 0.0, end: 30.0, title: "یەکەم".into() }, Chapter { start: 30.0, end: 60.0, title: "Two".into() }],
+            ..Default::default()
+        };
+        let idx = PacketIndex {
+            frames: (0..1500).map(|i| i as f64 * 0.04).collect(),
+            keyframes: (0..30).map(|i| i as f64 * 2.0).collect(),
+            bytes_before_key: (0..30).map(|i| i * 1_000_000).collect(),
+            total_bytes: 30_000_000,
+        };
+        (d, idx)
+    }
+
+    /// The Cut workspace: marking parts with the keys, stepping, undo, and
+    /// every panel drawn in both looks.
+    #[test]
+    fn the_cut_workspace_marks_parts_with_the_keyboard() {
+        use crate::cut::{CutMode, Joining};
+        use egui::Key;
+        let (ctx, mut app) = test_app(&[]);
+        app.workspace = Workspace::Cut;
+        frame(&ctx, &mut app, vec![]); // the empty Cut view
+        let (d, idx) = film();
+        app.cut_loaded(PathBuf::from("C:/v/فیلمی ڕەسەن.mkv"), d, video(), idx);
+        assert!(app.cut.details.is_some() && !app.cut.loading);
+        assert_eq!(app.cut.keep, vec![0, 1, 2, 3, 4, 5]);
+        frame(&ctx, &mut app, vec![]);
+
+        // I at 2.5 s (the picture shown starts at 2.48), O at 5 s.
+        app.cut.pos = 2.5;
+        frame(&ctx, &mut app, vec![key(Key::I)]);
+        assert_eq!(app.cut.mark_in, Some(2.48));
+        app.cut.pos = 5.0;
+        frame(&ctx, &mut app, vec![key(Key::O)]);
+        assert_eq!(app.cut.segs.list.len(), 1);
+        assert_eq!((app.cut.segs.list[0].start, app.cut.segs.list[0].end), (2.48, 5.0));
+        // O alone: a part from the end of the last one.
+        app.cut.pos = 9.0;
+        frame(&ctx, &mut app, vec![key(Key::O)]);
+        assert_eq!((app.cut.segs.list[1].start, app.cut.segs.list[1].end), (5.0, 9.0));
+
+        // Frame and keyframe steps.
+        app.cut.pos = 6.0;
+        frame(&ctx, &mut app, vec![key(Key::ArrowRight)]);
+        assert!((app.cut.pos - 6.04).abs() < 1e-9);
+        frame(&ctx, &mut app, vec![key(Key::ArrowLeft)]);
+        frame(&ctx, &mut app, vec![key(Key::ArrowLeft)]);
+        assert!((app.cut.pos - 5.96).abs() < 1e-9);
+        frame(&ctx, &mut app, vec![shift(Key::ArrowRight)]);
+        assert_eq!(app.cut.pos, 6.0);
+        frame(&ctx, &mut app, vec![shift(Key::ArrowLeft)]);
+        assert_eq!(app.cut.pos, 4.0);
+
+        // S splits the part under the playhead; Delete removes; Ctrl+Z brings back.
+        app.cut.pos = 7.0;
+        frame(&ctx, &mut app, vec![key(Key::S)]);
+        assert_eq!(app.cut.segs.list.len(), 3);
+        frame(&ctx, &mut app, vec![key(Key::Delete)]);
+        assert_eq!(app.cut.segs.list.len(), 2);
+        frame(&ctx, &mut app, vec![ctrl(Key::Z)]);
+        assert_eq!(app.cut.segs.list.len(), 3);
+        frame(&ctx, &mut app, vec![ctrl(Key::Y)]);
+        assert_eq!(app.cut.segs.list.len(), 2);
+        // ↑ selects the part above and goes to its start.
+        frame(&ctx, &mut app, vec![key(Key::ArrowUp)]);
+        assert_eq!(app.cut.segs.selected, Some(0));
+        assert_eq!(app.cut.pos, 2.48);
+        // Zoom keys.
+        frame(&ctx, &mut app, vec![key(Key::Plus)]);
+        assert!(app.cut.view.1 - app.cut.view.0 < 60.0);
+        frame(&ctx, &mut app, vec![key(Key::Num0)]);
+        assert_eq!(app.cut.view, (0.0, 60.0));
+
+        // Cutting parts out exports what is between them.
+        app.cut.keep_mode = cut_view::KeepMode::Remove;
+        let kept = app.cut.export_parts();
+        assert_eq!(kept.iter().map(|p| (p.start, p.end)).collect::<Vec<_>>(), vec![(0.0, 2.48), (7.0, 60.0)]);
+
+        for dark in [true, false] {
+            app.settings.dark = dark;
+            app.apply_theme(&ctx);
+            for mode in [CutMode::Keyframe, CutMode::Smart, CutMode::Exact] {
+                for joining in [Joining::OneFile, Joining::PerPart] {
+                    for keep in [cut_view::KeepMode::Keep, cut_view::KeepMode::Remove] {
+                        app.cut.mode = mode;
+                        app.cut.joining = joining;
+                        app.cut.keep_mode = keep;
+                        frame(&ctx, &mut app, vec![]);
+                    }
+                }
+            }
+        }
+        // Parts go to Convert as trimmed files.
+        app.cut.keep_mode = cut_view::KeepMode::Keep;
+        let before = app.tasks.len();
+        app.cut_send_to_convert_for_test();
+        assert_eq!(app.tasks.len(), before + 2);
+        assert_eq!(app.workspace, Workspace::Convert);
+        assert_eq!((app.tasks[before].edits.trim_start, app.tasks[before].edits.trim_end), (2.48, 5.0));
+    }
+
+    /// The Tracks workspace: every tab, the job list and the "already
+    /// exists" question draw in both looks.
+    #[test]
+    fn the_tracks_workspace_draws_every_tab() {
+        use crate::ops::{Finish, Op, OpStatus, Step};
+        let (ctx, mut app) = test_app(&[]);
+        app.workspace = Workspace::Tracks;
+        frame(&ctx, &mut app, vec![]);
+        let (d, idx) = film();
+        app.tracks_take(true, PathBuf::from("C:/v/فیلم.mkv"), d.clone());
+        app.tracks_take(false, PathBuf::from("C:/v/فیلم.en.srt"), crate::media::Details { ok: true, streams: vec![crate::media::Stream { index: 0, kind: crate::media::Kind::Subtitle, codec: "subrip".into(), ..Default::default() }], ..Default::default() });
+        assert_eq!(app.tracks.tracks.len(), 7);
+        assert_eq!(app.tracks.tracks[6].lang, "en", "language from the file name");
+        assert!(!app.tracks.tracks[6].default, "added tracks are never made default");
+        app.tracks.index = Some(idx);
+        app.tracks.join = vec![(PathBuf::from("C:/v/a.mkv"), Some(d.clone())), (PathBuf::from("C:/v/b.mkv"), Some(d.clone()))];
+        // Jobs in every state.
+        let op = Op { title: "Cut 2 parts".into(), steps: vec![Step::default()], finish: Finish::Files(vec![]), out_dir: PathBuf::from("C:/v"), replace: false };
+        for st in [OpStatus::Waiting, OpStatus::Running, OpStatus::Done, OpStatus::Failed, OpStatus::Cancelled] {
+            let id = app.ops.push(op.clone());
+            let e = app.ops.entries.iter().find(|e| e.id == id).unwrap();
+            let mut s = e.state.lock().unwrap();
+            s.status = st;
+            s.progress = 0.5;
+            s.error = "boom".into();
+            s.log = vec!["ffmpeg -i x".into()];
+        }
+        for dark in [true, false] {
+            app.settings.dark = dark;
+            app.apply_theme(&ctx);
+            for c in crate::media::CONTAINERS {
+                app.tracks.container = c;
+                for tab in [tracks_view::TracksTab::Mux, tracks_view::TracksTab::Split, tracks_view::TracksTab::Join] {
+                    app.tracks.tab = tab;
+                    for kind in [tracks_view::SplitKind::Size, tracks_view::SplitKind::Duration, tracks_view::SplitKind::Parts, tracks_view::SplitKind::Chapters, tracks_view::SplitKind::Times] {
+                        app.tracks.split_kind = kind;
+                        frame(&ctx, &mut app, vec![]);
+                    }
+                }
+            }
+            app.confirm = Some(jobs_view::Confirm { ops: vec![op.clone()], existing: vec![PathBuf::from("C:/v/فیلم (tracks).mkv")], queued_clash: false });
+            frame(&ctx, &mut app, vec![]);
+            app.op_log = app.ops.entries.first().map(|e| e.id);
+            frame(&ctx, &mut app, vec![]);
+            app.op_log = None;
+        }
+        // Escape on the question: nothing is written.
+        frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.confirm.is_none());
+        // MP4 cannot take the picture subtitles or the font: the job is refused.
+        app.tracks.container = crate::media::Container::Mp4;
+        let (errors, _) = crate::mux::check(&app.tracks.job().unwrap());
+        assert_eq!(errors.len(), 2, "{errors:?}");
     }
 }

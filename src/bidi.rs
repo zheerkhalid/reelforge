@@ -280,6 +280,17 @@ pub fn over(ui: &Ui, widget: &egui::Response, text: &str, left: f32, right: f32)
 /// shown joined and in reading order (egui's own text box cannot do that).
 pub fn text_edit(ui: &mut Ui, text: &mut String, width: f32, hint: &str) -> egui::Response {
     let response = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(width));
+    native_overlay(ui, text, response)
+}
+
+/// [`text_edit`] that always takes `width`, also inside a grid.
+pub fn text_edit_fixed(ui: &mut Ui, text: &mut String, width: f32, hint: &str) -> egui::Response {
+    let h = ui.spacing().interact_size.y;
+    let response = ui.add_sized([width, h], egui::TextEdit::singleline(text).hint_text(hint));
+    native_overlay(ui, text, response)
+}
+
+fn native_overlay(ui: &mut Ui, text: &str, response: egui::Response) -> egui::Response {
     if needs_native(text) && !response.has_focus() && ui.is_rect_visible(response.rect) {
         let size = egui::TextStyle::Body.resolve(ui.style()).size;
         if measure(ui, text, size, false).is_some() {

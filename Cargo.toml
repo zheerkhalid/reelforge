@@ -1,8 +1,8 @@
 [package]
 name = "reelforge"
-version = "1.1.1"
+version = "2.0.0"
 edition = "2021"
-description = "Fast, easy video and audio converter with GPU acceleration"
+description = "Fast, easy video and audio converter with GPU acceleration, lossless cutter and track editor"
 authors = ["Zheer Khalid (https://zheer.dev)"]
 homepage = "https://zheer.dev"
 repository = "https://github.com/zheerkhalid/reelforge"
@@ -21,7 +21,7 @@ serde_json = "1"
 dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [build-dependencies]
 tiny-skia = "0.11"

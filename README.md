@@ -4,17 +4,18 @@
 
 # ReelForge
 
-### Convert any video or audio, fast. Your graphics card does the heavy lifting.
+### Convert, cut and edit the tracks of any video. Your graphics card does the heavy lifting.
 
-A friendly, native video and audio converter for Windows, written in **Rust**.
-Pick a file, pick one of **409 ready-made profiles**, and press **Convert**.
+A friendly, native video and audio tool for Windows, written in **Rust**.
+**Convert** with one of **409 ready-made profiles**, **Cut** parts out of a video without re-encoding,
+and change its **Tracks**: languages, titles, subtitles, chapters, split and join.
 
 <p>
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-E02F7A?style=for-the-badge" />
   <img alt="Profiles" src="https://img.shields.io/badge/profiles-409-FF8A3D?style=for-the-badge" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-48%20passing-2EA44F?style=for-the-badge" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-75%20passing-2EA44F?style=for-the-badge" />
 </p>
 
 <p>
@@ -27,6 +28,8 @@ Pick a file, pick one of **409 ready-made profiles**, and press **Convert**.
 </p>
 
 [**Features**](#-features) ·
+[**Cut**](#%EF%B8%8F-cut-lossless-cutting) ·
+[**Tracks**](#-tracks-mux-split-and-join) ·
 [**Screenshots**](#%EF%B8%8F-screenshots) ·
 [**Download**](#-download) ·
 [**Profiles**](#-profile-library) ·
@@ -95,6 +98,50 @@ Pick a file, pick one of **409 ready-made profiles**, and press **Convert**.
 </tr>
 </table>
 
+## ✂️ Cut: lossless cutting
+
+<img src="docs/screenshots/cut.png" alt="The Cut workspace: player, timeline with pictures and sound, and three marked parts" width="860" />
+
+Open a video in **Cut**, mark the parts you want, and export them in seconds without losing any quality.
+
+- **Frame-accurate player**: play, `J` `K` `L` for slower / pause / faster, step one frame with `←` `→` or one keyframe with `Shift+←` `→`
+- **Zoomable timeline** with picture thumbnails, the sound wave, keyframe ticks and every part in its own colour; drag a part's edge to change it (hold `Shift` to snap to a keyframe)
+- **Many parts**: mark with `I` and `O`, split at the playhead with `S`, name, reorder, untick, undo and redo; **Cut marked parts out** keeps everything else instead
+- **Preview** a single part or **play only the parts**, one after another (`P`)
+- **Export** as one joined file (with a chapter for each part) or one file per part, in MKV, MP4, MOV or WebM, with the tracks you choose
+- Three ways to cut:
+  - **Lossless**: copies the streams, so a part can only start on a keyframe. ReelForge shows exactly where each part will really start (*Lossless starts at 00:15.680, 0.52 s earlier*) and can snap the starts to keyframes for you
+  - **Smart cut** (beta): re-encodes only the few frames from your start to the next keyframe and copies the rest, so the start is exact and it is still almost lossless (H.264 and HEVC)
+  - **Re-encode exactly**: frame-exact with the selected Convert profile and your graphics card
+- **Convert the parts…** sends the parts to Convert as trimmed files for any of the 409 profiles
+
+<img src="docs/screenshots/cut-light.png" alt="The Cut workspace in the light look" width="860" />
+
+## 🎞 Tracks: mux, split and join
+
+<img src="docs/screenshots/tracks.png" alt="The Tracks workspace listing video, three sound tracks, two subtitles, a cover and an attachment" width="860" />
+
+- **Every track** of a file with codec, details, language, title, default and forced
+- **Keep, remove and reorder** tracks; **edit language** (with a list of languages), **title**, **default** and **forced**
+- **Add tracks from other files**: sound tracks, `.srt` / `.ass` / `.ssa` / `.vtt` subtitles (non-UTF-8 files are converted), with a delay for each
+- **Chapters**: keep, remove, or load from a file (FFmpeg metadata, `00:00:00.000 Title` lines or OGM); **attachments** such as fonts and covers
+- **Save any track on its own** (demux), or all of them at once
+- **Change the container** (MKV ↔ MP4 ↔ MOV ↔ WebM); tracks that cannot go into the new container are flagged, and text subtitles are converted for MP4 when needed
+- **Split** by size (with *FAT32*, *Email 25 MB* and other presets), by length, into equal parts, at chapters or at times you type, always on keyframes and with a preview of the parts
+- **Join** files end to end without re-encoding when their tracks match; if they don't, ReelForge says why and can join them by converting instead
+
+<table>
+<tr>
+<td align="center"><img src="docs/screenshots/split.png" alt="Split by size with a preview of the parts" /><br/><sub><b>Split</b>: by size, length, parts, chapters or times</sub></td>
+<td align="center"><img src="docs/screenshots/join.png" alt="Joining three files" /><br/><sub><b>Join</b>: checks the files match before joining</sub></td>
+</tr>
+<tr>
+<td align="center" colspan="2"><img src="docs/screenshots/tracks-light.png" alt="The Tracks workspace in the light look" width="640" /></td>
+</tr>
+</table>
+
+**Nothing is ever written over.** Every Cut and Tracks job makes new files (next to the original unless you choose a folder). If a file with the same name exists, ReelForge asks first: save with a new name, replace, or cancel. Jobs run one after another in the job list at the bottom, where they can be stopped; a stopped or failed job leaves nothing behind.
+
 ## 🖼️ Screenshots
 
 <table>
@@ -120,6 +167,26 @@ Pick a file, pick one of **409 ready-made profiles**, and press **Convert**.
 | `Ctrl+A` | Tick all files |
 | `Esc` | Close the open window |
 | Right-click a file | Menu: edit, play, show in folder, conversion log, remove |
+
+In **Cut**:
+
+| Key | What it does |
+|---|---|
+| `Space` | Play / pause |
+| `J` `K` `L` | Play slower or backwards / pause / faster |
+| `←` `→` | One frame back / forward |
+| `Shift+←` `→` | Previous / next keyframe |
+| `Ctrl+←` `→` | One second back / forward |
+| `Home` `End` | Start / end of the video |
+| `I` `O` | Mark the start / end of a part |
+| `S` | Split the part under the playhead |
+| `P` | Play only the parts |
+| `↑` `↓` | Previous / next part |
+| `Delete` | Remove the selected part |
+| `Ctrl+Z` `Ctrl+Y` | Undo / redo |
+| `+` `-` `0` | Zoom the timeline in / out / whole file |
+| `Ctrl+E` | Export |
+| `Ctrl+O` | Open a video |
 
 ## 📥 Download
 
@@ -169,7 +236,9 @@ cargo build --release
 
 The icon is drawn in code at build time (`build.rs`, using tiny-skia) and embedded with version info. The C runtime is linked statically, so the EXE runs on a clean Windows install.
 
-`cargo test` runs 48 tests: the FFmpeg command for every kind of job, output naming, the size estimate, Kurdish text drawing, the whole window drawn without a screen in every state (with simulated key presses), and one real stop-and-clean-up conversion (skipped when FFmpeg is not installed).
+`cargo test` runs 75 tests: the FFmpeg command for every kind of job, output naming, the size estimate, Kurdish text drawing, the whole window drawn without a screen in every state (with simulated key presses), and one real stop-and-clean-up conversion. The Cut and Tracks tests make small sample videos with FFmpeg (several sound and subtitle tracks, chapters) and check the results with ffprobe: where lossless cuts land, exact frame counts for smart cut and exact re-encoding, joined parts with chapters, edited and added tracks, demux and rebuild, split and join back. Tests that need FFmpeg are skipped when it is not installed; set `REELFORGE_TEST_DIR` to choose where their files go.
+
+`ReelForge.exe --demo` opens Cut and Tracks with generated sample files (made in `%TEMP%\ReelForge-demo`, or `REELFORGE_DEMO_DIR`). `--screenshot <png> [--view convert|cut|tracks|split|join] [--light]` saves a picture of the window; `--help` lists everything.
 
 `ReelForge.exe --selftest <folder>` runs an end-to-end conversion check across the main profiles (CPU and GPU) with FFmpeg.
 
@@ -178,7 +247,16 @@ The icon is drawn in code at build time (`build.rs`, using tiny-skia) and embedd
 ```
 src/
   main.rs       entry point, window, command line
-  app.rs        the whole UI: file list, preview, picker, customize, edit, options
+  app.rs        the Convert UI: file list, preview, picker, customize, edit, options
+  app/cut_view.rs     the Cut workspace: player, timeline, parts, export
+  app/tracks_view.rs  the Tracks workspace: tracks, split, join
+  app/jobs_view.rs    the job list and the "file exists" question
+  cut.rs        parts (undo, invert, keyframes) and the lossless / smart / exact cut commands
+  mux.rs        track editing, demux, split and join commands
+  media.rs      ffprobe details, keyframe index, containers, languages, chapters
+  ops.rs        the job queue: runs FFmpeg steps in a hidden folder, never overwrites
+  player.rs     frames, playback with sound (waveOut), thumbnails and the sound wave
+  demo.rs       sample files for --demo
   engine.rs     probing (ffprobe), FFmpeg command building, job queue and progress
   gpu.rs        graphics-card detection and hardware-encoder verification
   profiles.rs   the profile library, generated in code
@@ -193,6 +271,9 @@ src/
 - Windows only. FFmpeg is needed and is not bundled.
 - While you are typing in a text box (output folder, watermark text), Kurdish and Arabic letters appear unjoined; they are shown correctly as soon as you leave the box. Window title bars show such names inside the window instead.
 - Protected (encrypted) DVDs and Blu-rays cannot be read.
+- Lossless cuts start on the keyframe at or before the mark (the Cut view shows where). Smart cut works for H.264 and HEVC only and is marked beta: the re-encoded frames are checked in tests with FFmpeg, not on every player.
+- When a lossless part ends, its sound may stop a few hundredths of a second before its picture.
+- The player plays sound through the Windows sound output; playing backwards (`J`) shows pictures only.
 - The expected size is an estimate. Lossless formats and GIF cannot be estimated.
 - The right-click menu, double-click and the *Cancel shutdown* button were not clicked through by hand for this release, and *Shut down when done* has never been run to an actual shutdown. `Ctrl+O` is not part of the automated key tests (it opens a system dialog).
 

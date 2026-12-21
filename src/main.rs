@@ -2,8 +2,14 @@
 
 mod app;
 mod bidi;
+mod cut;
+mod demo;
 mod engine;
 mod gpu;
+mod media;
+mod mux;
+mod ops;
+mod player;
 mod profiles;
 mod selftest;
 mod settings;
@@ -13,27 +19,79 @@ use selftest::selftest;
 use eframe::egui;
 use std::path::PathBuf;
 
+const HELP: &str = "ReelForge - video and audio converter, cutter and track editor
+
+Usage: ReelForge.exe [options] [files...]
+
+  files                  Open these files (in the Convert workspace, or in
+                         Cut / Tracks with --view)
+  --view <name>          Workspace to open: convert, cut, tracks, split, join
+  --demo                 Open Cut and Tracks with an invented sample clip
+                         (made with FFmpeg in a temporary folder)
+  --screenshot <png>     Save a picture of the window and quit
+  --light                Light theme (for --screenshot)
+  --selftest <folder>    Convert and cut sample clips in <folder>, then quit
+  --version              Print the version and quit
+  --help                 Show this text";
+
+#[cfg(windows)]
+fn attach_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: attaches to the console of the program that started us, if any.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+#[cfg(not(windows))]
+fn attach_console() {}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<PathBuf> = None;
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut start = app::Start::default();
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--selftest" && i + 1 < args.len() {
-            selftest(PathBuf::from(&args[i + 1]));
-            return Ok(());
+        match args[i].as_str() {
+            "--selftest" if i + 1 < args.len() => {
+                attach_console();
+                selftest(PathBuf::from(&args[i + 1]));
+                return Ok(());
+            }
+            "--screenshot" if i + 1 < args.len() => {
+                screenshot = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+                continue;
+            }
+            "--view" if i + 1 < args.len() => {
+                start.view = args[i + 1].to_lowercase();
+                i += 2;
+                continue;
+            }
+            "--demo" => start.demo = true,
+            "--light" => start.light = true,
+            "--version" | "-V" => {
+                attach_console();
+                println!("ReelForge {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--help" | "-h" | "/?" => {
+                attach_console();
+                println!("{}", HELP);
+                return Ok(());
+            }
+            a if a.starts_with("--") => {
+                attach_console();
+                eprintln!("Unknown option: {}\n\n{}", a, HELP);
+                std::process::exit(2);
+            }
+            _ => files.push(PathBuf::from(&args[i])),
         }
-        if args[i] == "--screenshot" && i + 1 < args.len() {
-            screenshot = Some(PathBuf::from(&args[i + 1]));
-            i += 2;
-            continue;
-        }
-        files.push(PathBuf::from(&args[i]));
         i += 1;
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("ReelForge – Video & Audio Converter")
+        .with_title("ReelForge – Convert, Cut & Edit Tracks")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([980.0, 620.0])
         .with_drag_and_drop(true)
@@ -54,17 +112,17 @@ fn main() -> eframe::Result<()> {
             b.with_activate_ignoring_other_apps(false);
         }));
     }
-    run(options, screenshot, files)
+    run(options, screenshot, files, start)
 }
 
-fn run(options: eframe::NativeOptions, screenshot: Option<PathBuf>, files: Vec<PathBuf>) -> eframe::Result<()> {
+fn run(options: eframe::NativeOptions, screenshot: Option<PathBuf>, files: Vec<PathBuf>, start: app::Start) -> eframe::Result<()> {
     eframe::run_native(
         "ReelForge",
         options,
         Box::new(move |cc| {
-            let mut a = app::App::new(cc, screenshot);
+            let mut a = app::App::new(cc, screenshot, start);
             if !files.is_empty() {
-                a.add_files(files);
+                a.open_files(files);
             }
             Ok(Box::new(a))
         }),

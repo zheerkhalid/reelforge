@@ -3,6 +3,30 @@
 All notable changes to ReelForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-21
+
+### Added
+- **Cut workspace**: open a video, mark many parts and export them without re-encoding.
+  - Frame-accurate player with sound: `Space`, `J` `K` `L`, frame steps (`←` `→`), keyframe steps (`Shift+←` `→`), one-second steps (`Ctrl+←` `→`).
+  - Zoomable timeline with picture thumbnails, the sound wave, keyframe ticks and coloured parts; drag a part's edge to change it (`Shift` snaps to keyframes).
+  - Parts: mark with `I` / `O`, split with `S`, name, reorder, untick, remove, undo / redo, sort, snap starts to keyframes, and *Cut marked parts out* (keep the rest).
+  - Preview a part, or play only the parts (`P`).
+  - Export as one joined file (with chapters named after the parts) or one file per part, in MKV, MP4, MOV or WebM, with a choice of tracks.
+  - **Lossless** cutting shows where each part really starts (the keyframe before the mark); **Smart cut** (beta) re-encodes only the frames up to the next keyframe for an exact start; **Re-encode exactly** uses the selected Convert profile and the graphics card.
+  - *Convert the parts…* sends the parts to Convert as trimmed files.
+- **Tracks workspace**:
+  - Every track with codec, details, language, title, default and forced; keep, remove, reorder and edit them.
+  - Add sound and subtitle tracks from other files (with a delay), chapters from a file, and attachments (fonts, covers).
+  - Save any track, or every track, as its own file.
+  - Change the container (MKV, MP4, MOV, WebM), with a warning for each track that does not fit.
+  - **Split** by size, length, number of parts, chapters or typed times, on keyframes, with a preview of the parts.
+  - **Join** files end to end without re-encoding, after checking their tracks match; otherwise join them by converting.
+- **Job list** for Cut and Tracks jobs with progress, stop, log, show and play. Jobs never overwrite: when a file exists, ReelForge asks to save with a new name, replace it, or cancel.
+- `--demo`, `--view`, `--light`, `--help` and `--version` on the command line.
+
+### Changed
+- The window has three workspaces: **Convert** (unchanged), **Cut** and **Tracks**.
+
 ## [1.1.1] - 2026-12-19
 
 ### Changed

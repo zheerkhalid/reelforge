@@ -438,7 +438,7 @@ fn has_target(p: &Profile) -> bool {
 
 /// Character set of a subtitle file that isn't UTF-8 (old .srt files are
 /// often saved in a Windows code page; Arabic-script ones in 1256).
-fn subtitle_charenc(path: &Path) -> Option<&'static str> {
+pub fn subtitle_charenc(path: &Path) -> Option<&'static str> {
     let bytes = std::fs::read(path).ok()?;
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&bytes);
     if body.starts_with(&[0xFF, 0xFE]) {
