@@ -3,6 +3,33 @@
 All notable changes to ReelForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - 2026-12-23
+
+### Added
+- **Cut remembers the marked parts of each file.** Open the file again, even after closing ReelForge, and they are back. The list stays on this PC; it can be switched off in *Options → General*.
+- **Cut works on sound files too**: MP3, M4A, FLAC, WAV, Opus and others are cut in their own file type instead of being put into an MKV.
+- Closing the window while files are being written asks first, and unfinished files are cleaned up.
+- Chapters saved as XML by MKV tools can be loaded in Tracks.
+
+### Fixed
+- **Convert, data loss**: with *Overwrite* on, a stopped or failed conversion destroyed the older file. The new file now takes its place only when it is complete. A split conversion also overwrote older parts without asking.
+- **Lossless cuts**: in videos with B-frames (most H.264 and HEVC files) the last pictures of a part could be missing or wrong. A part now ends where a clean end is possible, at most a picture or two from the mark.
+- **Smart cut** failed, or gave wrong pictures, for short parts and starts close to a keyframe; sound and picture could be out of step. It is now refused for videos where it cannot work (open GOP) instead of giving damaged pictures.
+- **.ts, .mpg and .flv files**: still pictures, cuts, splits and trimmed conversions could be off by up to a whole keyframe distance.
+- **Join**: the files are now placed exactly behind each other; folder names with `#` or `%` work; HEVC files made with different settings no longer turn into garbage after the first one; files whose tracks are in another order, turned another way or made with other sound settings are named instead of joined badly.
+- **Join by converting without re-encoding** ignored the trims of the files.
+- **Split by size** could make parts larger than the limit.
+- Tracks that begin late (common in recordings) moved to the start when the container was changed or the track was saved or added elsewhere.
+- Videos filmed upright with a phone were shown and cut lying on their side in Cut, and sized wrongly in Convert.
+- Sound went silent or the picture stopped in the player when the sound track was shorter than the video.
+- *Play the parts* went wrong when the parts were reordered or overlapped.
+- Changing an MP4 to MKV in Convert failed when it had subtitles or a camera's time code track.
+- Burnt-in subtitles failed for files with an apostrophe in the name; a watermark with `%` could fail to appear.
+- Saving all attachments kept only one of two with the same name; big-endian and Blu-ray PCM sound could not be saved.
+- Undo after renaming a part went back one letter at a time; `Ctrl+Shift+Z` did not redo.
+- A damaged settings file was silently replaced by an empty one, losing your own profiles. It is now kept as `settings.json.damaged`.
+- Opening another file in Tracks while one was still being read could mix up the two.
+
 ## [2.0.0] - 2026-12-21
 
 ### Added

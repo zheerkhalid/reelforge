@@ -8,6 +8,8 @@ use crate::ops::{same_file, Finish, Op, OpStatus};
 pub(super) struct Confirm {
     pub ops: Vec<Op>,
     pub existing: Vec<PathBuf>,
+    /// What to say once the jobs are started.
+    pub notes: Vec<String>,
     /// Some outputs are already planned by a waiting job: replacing is not offered.
     pub queued_clash: bool,
 }
@@ -58,7 +60,9 @@ pub(super) fn rename_outputs(op: &mut Op, taken: &dyn Fn(&Path) -> bool) {
 fn op_outputs(op: &Op) -> Vec<PathBuf> {
     match &op.finish {
         Finish::Files(f) => f.iter().map(|(_, p)| p.clone()).collect(),
-        Finish::Parts { dir, stem, ext } => (1..=99).map(|n| crate::ops::part_name(dir, stem, ext, n)).take_while(|p| p.exists()).chain(std::iter::once(crate::ops::part_name(dir, stem, ext, 1))).collect(),
+        Finish::Parts { dir, stem, ext } => {
+            (1..=99).map(|n| crate::ops::part_name(dir, stem, ext, n)).take_while(|p| p.exists()).chain(std::iter::once(crate::ops::part_name(dir, stem, ext, 1))).collect()
+        }
     }
 }
 
@@ -133,7 +137,7 @@ impl App {
             }
         }
         if !existing.is_empty() {
-            self.confirm = Some(Confirm { ops, existing, queued_clash });
+            self.confirm = Some(Confirm { ops, existing, notes: notes.to_vec(), queued_clash });
             return;
         }
         self.push_ops(ops, notes);
@@ -158,6 +162,53 @@ impl App {
         self.message = Some((msg, GOOD));
         let ctx = self.ctx.clone();
         self.ops.pump(move || ctx.request_repaint());
+    }
+
+    /// Asks before closing while something is still being written.
+    pub(super) fn closing_window(&mut self, ctx: &egui::Context) {
+        let busy = self.converting || self.ops.busy();
+        if ctx.input(|i| i.viewport().close_requested()) && busy && !self.close_anyway {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.ask_close = true;
+        }
+        if !self.ask_close {
+            return;
+        }
+        if !busy {
+            // Everything finished while the question was open: close as asked.
+            self.ask_close = false;
+            self.close_anyway = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let mut choice = 0; // 1 stop and close, 2 stay
+        let modal = egui::Modal::new(egui::Id::new("closing")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(RichText::new("Files are still being written").size(16.0).strong());
+            ui.add_space(4.0);
+            ui.label("Closing now stops them. Unfinished files are removed; your originals are not touched. Without an answer, ReelForge closes when everything is done.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Keep working").strong().color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                    choice = 2;
+                }
+                if ui.button("Stop and close").clicked() {
+                    choice = 1;
+                }
+            });
+        });
+        if modal.should_close() && choice == 0 {
+            choice = 2;
+        }
+        match choice {
+            1 => {
+                self.ask_close = false;
+                self.close_anyway = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            2 => self.ask_close = false,
+            _ => {}
+        }
     }
 
     pub(super) fn confirm_window(&mut self, ctx: &egui::Context) {
@@ -204,7 +255,7 @@ impl App {
                 for op in c.ops.iter_mut() {
                     op.replace = true;
                 }
-                self.push_ops(c.ops, &[]);
+                self.push_ops(c.ops, &c.notes);
             }
             2 => {
                 let planned = self.ops.planned_outputs();
@@ -214,7 +265,7 @@ impl App {
                     rename_outputs(op, &taken);
                     chosen.extend(op_outputs(op));
                 }
-                self.push_ops(c.ops, &[]);
+                self.push_ops(c.ops, &c.notes);
             }
             _ => self.message = Some(("Nothing was written".into(), WARN)),
         }

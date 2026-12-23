@@ -59,15 +59,22 @@ pub(super) struct CutState {
     pub speed: f64,
     /// Playing only the parts that will be exported.
     pub play_parts: bool,
+    /// Which of them is playing (position in the export).
+    part_now: Option<usize>,
     /// J while paused: stepping backwards.
     reverse: Option<Instant>,
     pub segs: Segments,
+    /// The parts and the keep mode as they were last remembered.
+    remembered: (Vec<cut::Segment>, bool),
+    changed_at: Option<Instant>,
     pub mark_in: Option<f64>,
     /// Visible part of the timeline.
     pub view: (f64, f64),
     pub mode: CutMode,
     pub joining: Joining,
     pub container: Option<Container>,
+    /// Sound files: keep the file's own type ("mp3") instead of a container.
+    pub sound_ext: Option<String>,
     pub keep: Vec<usize>,
     pub keep_mode: KeepMode,
     pub chapters: bool,
@@ -102,13 +109,17 @@ impl Default for CutState {
             playback: None,
             speed: 1.0,
             play_parts: false,
+            part_now: None,
             reverse: None,
             segs: Segments::default(),
+            remembered: (vec![], false),
+            changed_at: None,
             mark_in: None,
             view: (0.0, 1.0),
             mode: CutMode::Keyframe,
             joining: Joining::OneFile,
             container: None,
+            sound_ext: None,
             keep: vec![],
             keep_mode: KeepMode::Keep,
             chapters: true,
@@ -147,9 +158,57 @@ impl CutState {
             0.04
         }
     }
+    /// How FFmpeg opens the file for what is shown at `t`.
+    fn open_at(&self, t: f64) -> player::Opening {
+        let (format, start) = self.details.as_ref().map(|d| (d.format.as_str(), d.start)).unwrap_or(("", 0.0));
+        player::Opening::at(format, start, &self.index.keyframes, t)
+    }
+    /// Where a part ends when its end is marked now: before the picture shown,
+    /// but at the end of the file the last picture belongs to it.
+    fn end_time(&self) -> f64 {
+        let dur = self.duration();
+        let at_end = self.pos >= dur - 0.001 || self.index.frames.last().map(|l| self.pos >= *l - 1e-6).unwrap_or(false);
+        if at_end {
+            dur
+        } else if self.playback.is_some() {
+            self.pos
+        } else {
+            self.shown_time()
+        }
+    }
     /// The playhead on the start of the picture shown.
     fn shown_time(&self) -> f64 {
         media::frame_at(&self.index.frames, self.pos).unwrap_or(self.pos)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Follow {
+    /// Part `i` is playing.
+    Stay(usize),
+    /// Go to the start of part `i`.
+    Jump(usize),
+    Stop,
+}
+
+/// What "Play the parts" does at `t` while part `now` plays. The parts come in
+/// export order, which need not be the order in time, and may overlap.
+fn follow_parts(parts: &[cut::Segment], now: Option<usize>, t: f64) -> Follow {
+    let Some(i) = now.filter(|i| *i < parts.len()) else {
+        // After a click in the timeline: the part there, else the next one.
+        return match parts.iter().position(|p| t >= p.start - 0.02 && t < p.end) {
+            Some(i) => Follow::Stay(i),
+            None => parts.iter().position(|p| p.start > t).map(Follow::Jump).unwrap_or(Follow::Stop),
+        };
+    };
+    if t < parts[i].end - 0.001 {
+        return Follow::Stay(i);
+    }
+    match parts.get(i + 1) {
+        // It goes on right here: no need to stop and start again.
+        Some(p) if (p.start - parts[i].end).abs() < 0.002 && t < p.end => Follow::Stay(i + 1),
+        Some(_) => Follow::Jump(i + 1),
+        None => Follow::Stop,
     }
 }
 
@@ -181,6 +240,7 @@ impl App {
     // ------------------------------------------------------------ loading
 
     pub(super) fn open_cut(&mut self, path: PathBuf) {
+        self.cut_remember(true);
         if let Some(mut p) = self.cut.playback.take() {
             p.stop();
         }
@@ -196,7 +256,7 @@ impl App {
         std::thread::spawn(move || {
             let d = media::inspect(&path);
             let info = engine::probe(&path);
-            let idx = media::scan_packets(&path, d.video().map(|v| v.index));
+            let idx = media::scan_packets(&path, d.video().map(|v| v.index), d.start);
             *inbox.lock().unwrap() = Some((path, d, info, idx));
             ctx.request_repaint();
         });
@@ -222,13 +282,27 @@ impl App {
                     self.cut.view = (0.0, dur);
                     self.cut.keep = d.streams.iter().filter(|s| s.kind != Kind::Data && !s.cover).map(|s| s.index).collect();
                     self.cut.container = Container::from_path(&path).or(Some(Container::Mkv));
+                    self.cut.sound_ext = cut::sound_type(&d, &path);
                     if let Some(v) = d.video() {
-                        self.cut.frame_size = player::fit_size(v.width, v.height, 960);
+                        self.cut.frame_size = {
+                            let (w, h) = v.shown_size();
+                            player::fit_size(w, h, 960)
+                        };
                     }
-                    self.cut.mode = if self.cut.mode == CutMode::Smart && !cut::smart_cut_possible(&d) { CutMode::Keyframe } else { self.cut.mode };
+                    self.cut.mode = if self.cut.mode == CutMode::Smart && !cut::smart_cut_possible(&d, &idx) { CutMode::Keyframe } else { self.cut.mode };
+                    let size = d.size;
                     self.cut.details = Some(d);
                     self.cut.info = Some(info);
                     self.cut.index = idx;
+                    if self.settings.remember_parts && !self.cut.demo_parts {
+                        if let Some(e) = self.memory.find(&path, size, dur) {
+                            let n = e.parts.len();
+                            self.cut.remembered = (e.parts.clone(), e.remove);
+                            self.cut.segs.begin_with(e.parts);
+                            self.cut.keep_mode = if e.remove { KeepMode::Remove } else { KeepMode::Keep };
+                            self.message = Some((format!("The {} part(s) you marked in this file last time are back (\"Clear\" removes them)", n), GOOD));
+                        }
+                    }
                     self.cut.thumbs_wanted = true;
                     if self.cut.demo_parts {
                         self.cut.demo_parts = false;
@@ -256,6 +330,7 @@ impl App {
                 self.cut.wave = Some(w);
             }
         }
+        self.cut_remember(false);
         // Playback moves the playhead; a still frame shows the playhead's picture.
         let mut stop = false;
         let dur = self.cut.duration();
@@ -298,6 +373,35 @@ impl App {
         }
     }
 
+    /// Stores the marked parts of the open file: `now`, or once they have not
+    /// changed for a moment.
+    pub(super) fn cut_remember(&mut self, now: bool) {
+        if self.demo || !self.settings.remember_parts || self.cut.details.is_none() || self.cut.drag.is_some() && !now {
+            return;
+        }
+        let remove = self.cut.keep_mode == KeepMode::Remove;
+        if self.cut.remembered.0 == self.cut.segs.list && self.cut.remembered.1 == remove {
+            self.cut.changed_at = None;
+            return;
+        }
+        let since = *self.cut.changed_at.get_or_insert_with(Instant::now);
+        if !now && since.elapsed().as_secs_f64() < 1.0 {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(1100));
+            return;
+        }
+        self.cut.changed_at = None;
+        self.cut.remembered = (self.cut.segs.list.clone(), remove);
+        let (Some(path), Some(size)) = (self.cut.path.clone(), self.cut.details.as_ref().map(|d| d.size)) else { return };
+        // Another ReelForge window may have added files meanwhile.
+        if let Some(d) = self.memory_dir.clone() {
+            self.memory = crate::memory::Memory::load(&d);
+        }
+        self.memory.put(crate::memory::Entry { path, size, parts: self.cut.segs.list.clone(), remove });
+        if let Some(d) = &self.memory_dir {
+            self.memory.save(d);
+        }
+    }
+
     fn cut_load_pictures(&mut self) {
         let Some(path) = self.cut.path.clone() else { return };
         let Some(d) = self.cut.details.clone() else { return };
@@ -306,7 +410,8 @@ impl App {
             if self.cut.thumbs_wanted {
                 self.cut.thumbs_wanted = false;
                 let inbox = self.cut.thumbs_inbox.clone();
-                let aspect = if v.height > 0 { v.width as f32 / v.height as f32 } else { 16.0 / 9.0 };
+                let (vw, vh) = v.shown_size();
+                let aspect = if vh > 0 { vw as f32 / vh as f32 } else { 16.0 / 9.0 };
                 let (dur, c2) = (d.duration, ctx.clone());
                 std::thread::spawn(move || {
                     if let Some((img, w)) = player::thumbnails(&path, dur, 48, 54, aspect) {
@@ -326,9 +431,9 @@ impl App {
         }
         self.cut.wave_track = Some(self.cut.audio_track);
         self.cut.wave = None;
-        let (inbox, ctx, track, dur) = (self.cut.wave_inbox.clone(), self.ctx.clone(), self.cut.audio_track, d.duration);
+        let (inbox, ctx, track, start, dur) = (self.cut.wave_inbox.clone(), self.ctx.clone(), self.cut.audio_track, d.start, d.duration);
         std::thread::spawn(move || {
-            if let Some(w) = player::waveform(&path, track, dur, 3000) {
+            if let Some(w) = player::waveform(&path, track, start, dur, 3000) {
                 *inbox.lock().unwrap() = Some((path, track, w));
                 ctx.request_repaint();
             }
@@ -339,7 +444,8 @@ impl App {
         if self.cut.path.is_none() {
             return true;
         }
-        let pics = !self.cut.has_video() || (self.cut.thumbs.is_some() && self.cut.tex.is_some() && self.cut.worker.as_ref().map(|w| !w.busy.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true));
+        let pics =
+            !self.cut.has_video() || (self.cut.thumbs.is_some() && self.cut.tex.is_some() && self.cut.worker.as_ref().map(|w| !w.busy.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true));
         let wave = self.cut.audio_count() == 0 || self.cut.wave.is_some();
         !self.cut.loading && self.cut.details.is_some() && pics && wave && self.cut.requested.map(|r| (r - self.cut.shown_time()).abs() < 1e-6).unwrap_or(false)
     }
@@ -362,7 +468,7 @@ impl App {
         if self.cut.requested.map(|r| (r - t).abs() > 1e-6).unwrap_or(true) {
             let (w, h) = self.cut.frame_size;
             if let Some(worker) = &self.cut.worker {
-                worker.request(&path, t, w, h);
+                worker.request(&path, self.cut.open_at(t), w, h);
             }
             self.cut.requested = Some(t);
         }
@@ -378,6 +484,7 @@ impl App {
         }
         self.cut.reverse = None;
         self.cut.pos = t;
+        self.cut.part_now = None;
         if was_playing {
             self.cut_play_from(t);
         }
@@ -406,7 +513,7 @@ impl App {
         let (w, h) = self.cut.frame_size;
         let audio = if self.cut.audio_count() > 0 { Some(self.cut.audio_track.min(self.cut.audio_count() - 1)) } else { None };
         let ctx = self.ctx.clone();
-        self.cut.playback = Playback::start(&path, t, self.cut.speed, &self.cut.index.frames, self.cut.has_video(), w, h, audio, move || ctx.request_repaint());
+        self.cut.playback = Playback::start(&path, self.cut.open_at(t), self.cut.speed, &self.cut.index.frames, self.cut.has_video(), w, h, audio, move || ctx.request_repaint());
         self.cut.pos = t;
     }
 
@@ -428,30 +535,24 @@ impl App {
         };
         self.cut_stop_playback();
         // Start in the part under the playhead, else at the first part.
-        let start = parts.iter().find(|p| self.cut.pos >= p.start && self.cut.pos < p.end - 0.05).map(|_| self.cut.pos).unwrap_or(first.start);
+        let here = parts.iter().position(|p| self.cut.pos >= p.start && self.cut.pos < p.end - 0.05);
+        let start = if here.is_some() { self.cut.pos } else { first.start };
+        self.cut.part_now = Some(here.unwrap_or(0));
         self.cut.play_parts = true;
         self.cut_play_from(start);
     }
 
     fn cut_follow_parts(&mut self) {
         let parts = self.cut.export_parts();
-        let t = self.cut.pos;
-        if parts.iter().any(|p| t >= p.start - 0.02 && t < p.end) {
-            return;
-        }
-        // Past the end of a part: on to the next one (in export order).
-        let cur = parts.iter().position(|p| t >= p.end - 0.02 && t < p.end + 0.5);
-        let next = match cur {
-            Some(i) => parts.get(i + 1),
-            None => parts.iter().find(|p| p.start > t),
-        };
-        match next.cloned() {
-            Some(p) => {
+        match follow_parts(&parts, self.cut.part_now, self.cut.pos) {
+            Follow::Stay(i) => self.cut.part_now = Some(i),
+            Follow::Jump(i) => {
                 self.cut_stop_playback();
-                self.cut_play_from(p.start);
+                self.cut_play_from(parts[i].start);
                 self.cut.play_parts = true;
+                self.cut.part_now = Some(i);
             }
-            None => self.cut_pause(),
+            Follow::Stop => self.cut_pause(),
         }
     }
 
@@ -496,7 +597,7 @@ impl App {
     }
 
     fn cut_mark_out(&mut self) {
-        let t = if self.cut.playback.is_some() { self.cut.pos } else { self.cut.shown_time() };
+        let t = self.cut.end_time();
         let dur = self.cut.duration();
         // Without I: from the end of the last part (or the beginning).
         let start = self.cut.mark_in.take().unwrap_or_else(|| self.cut.segs.list.iter().map(|s| s.end).filter(|e| *e <= t).fold(0.0, f64::max));
@@ -519,7 +620,7 @@ impl App {
     // ------------------------------------------------------------ keys
 
     pub(super) fn cut_keys(&mut self, ctx: &egui::Context) {
-        if self.confirm.is_some() || self.show_options || self.show_about || self.op_log.is_some() || self.show_picker || self.show_customize {
+        if self.confirm.is_some() || self.ask_close || self.show_options || self.show_about || self.op_log.is_some() || self.show_picker || self.show_customize {
             return;
         }
         if ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
@@ -533,11 +634,12 @@ impl App {
             return;
         }
         use egui::{Key, Modifiers};
-        let (ctrl_z, ctrl_y, ctrl_shift_z, ctrl_e) = ctx.input_mut(|i| {
+        // Ctrl+Shift+Z first: asking for Ctrl+Z takes it too.
+        let (ctrl_shift_z, ctrl_z, ctrl_y, ctrl_e) = ctx.input_mut(|i| {
             (
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
                 i.consume_key(Modifiers::COMMAND, Key::Z),
                 i.consume_key(Modifiers::COMMAND, Key::Y),
-                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
                 i.consume_key(Modifiers::COMMAND, Key::E),
             )
         });
@@ -676,7 +778,17 @@ impl App {
         }
         let out_dir = self.cut.out_dir.clone().or_else(|| path.parent().map(|p| p.to_path_buf())).unwrap_or_default();
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "clip".into());
-        let opts = cut::ExportOptions { mode: self.cut.mode, joining: self.cut.joining, container: self.cut.container, streams: self.cut.keep.clone(), out_dir, stem, replace: false, chapters: self.cut.chapters };
+        let opts = cut::ExportOptions {
+            mode: self.cut.mode,
+            joining: self.cut.joining,
+            container: self.cut.container,
+            sound_ext: self.cut.sound_ext.clone(),
+            streams: self.cut.keep.clone(),
+            out_dir,
+            stem,
+            replace: false,
+            chapters: self.cut.chapters,
+        };
         let enc = if self.cut.mode == CutMode::Exact {
             let p = self.current.clone();
             if p.vcodec == VCodec::Copy || p.acodec == ACodec::Copy && p.vcodec == VCodec::None {
@@ -688,7 +800,7 @@ impl App {
         } else {
             None
         };
-        let source = cut::Source { path: &path, details: &d, keys: &self.cut.index.keyframes };
+        let source = cut::Source { path: &path, details: &d, index: &self.cut.index };
         match cut::plan_export(&source, &parts, &opts, enc.as_ref()) {
             Ok(plan) => {
                 for o in &plan.outputs {
@@ -773,7 +885,10 @@ impl App {
         egui::SidePanel::right("cut-side").resizable(true).default_width(370.0).min_width(320.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.cut_side(ui));
         });
-        egui::TopBottomPanel::bottom("cut-timeline").resizable(false).frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 6))).show(ctx, |ui| self.cut_timeline(ui));
+        egui::TopBottomPanel::bottom("cut-timeline")
+            .resizable(false)
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 6)))
+            .show(ctx, |ui| self.cut_timeline(ui));
         egui::CentralPanel::default().show(ctx, |ui| self.cut_player(ui));
     }
 
@@ -874,7 +989,8 @@ impl App {
                 if on_key {
                     status_chip(ui, "🔑 keyframe".into(), GOOD).on_hover_text("A lossless cut can start exactly here");
                 } else if let Some(k) = media::key_at_or_before(keys, t) {
-                    status_chip(ui, format!("keyframe {:.2} s before", t - k), Color32::GRAY).on_hover_text("A lossless cut starting here really starts on that keyframe; smart cut or re-encode starts exactly here");
+                    status_chip(ui, format!("keyframe {:.2} s before", t - k), Color32::GRAY)
+                        .on_hover_text("A lossless cut starting here really starts on that keyframe; smart cut or re-encode starts exactly here");
                 }
             }
         });
@@ -906,7 +1022,14 @@ impl App {
             }
             if self.cut.audio_count() > 1 {
                 let n = self.cut.audio_count();
-                let names: Vec<String> = self.cut.details.as_ref().map(|d| d.streams.iter().filter(|s| s.kind == Kind::Audio).map(|s| format!("🔊 {} {}", s.codec_name(), if s.lang.is_empty() { s.title.clone() } else { s.lang.clone() })).collect()).unwrap_or_default();
+                let names: Vec<String> = self
+                    .cut
+                    .details
+                    .as_ref()
+                    .map(|d| {
+                        d.streams.iter().filter(|s| s.kind == Kind::Audio).map(|s| format!("🔊 {} {}", s.codec_name(), if s.lang.is_empty() { s.title.clone() } else { s.lang.clone() })).collect()
+                    })
+                    .unwrap_or_default();
                 let mut track = self.cut.audio_track.min(n - 1);
                 egui::ComboBox::from_id_salt("cut-audio").selected_text(names.get(track).cloned().unwrap_or_default()).width(150.0).show_ui(ui, |ui| {
                     for (i, n) in names.iter().enumerate() {
@@ -1036,7 +1159,13 @@ impl App {
                 continue;
             }
             let col = PART_COLORS[i % PART_COLORS.len()];
-            let fill = if !s.include { col.gamma_multiply(0.18) } else if removing { BAD.gamma_multiply(0.55) } else { col.gamma_multiply(0.75) };
+            let fill = if !s.include {
+                col.gamma_multiply(0.18)
+            } else if removing {
+                BAD.gamma_multiply(0.55)
+            } else {
+                col.gamma_multiply(0.75)
+            };
             let r = egui::Rect::from_x_y_ranges(x0..=x1, row.y_range());
             painter.rect_filled(r, 4.0, fill);
             if self.cut.segs.selected == Some(i) {
@@ -1203,7 +1332,11 @@ impl App {
             let s = self.cut.segs.list[i].clone();
             let sel = self.cut.segs.selected == Some(i);
             let col = PART_COLORS[i % PART_COLORS.len()];
-            let frame = egui::Frame::new().fill(if sel { col.gamma_multiply(0.16) } else { Color32::TRANSPARENT }).stroke(egui::Stroke::new(1.0_f32, if sel { col } else { ui.visuals().widgets.noninteractive.bg_stroke.color })).corner_radius(6).inner_margin(egui::Margin::same(6));
+            let frame = egui::Frame::new()
+                .fill(if sel { col.gamma_multiply(0.16) } else { Color32::TRANSPARENT })
+                .stroke(egui::Stroke::new(1.0_f32, if sel { col } else { ui.visuals().widgets.noninteractive.bg_stroke.color }))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(6));
             let r = frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let mut inc = s.include;
@@ -1267,6 +1400,7 @@ impl App {
         }
         if let Some((i, what)) = action {
             let pos = self.cut.shown_time();
+            let end = self.cut.end_time();
             match what {
                 "toggle" => self.cut.segs.toggle(i),
                 "remove" => self.cut.segs.remove(i),
@@ -1275,7 +1409,7 @@ impl App {
                 "start" if !self.cut.segs.set_start(i, pos) => {
                     self.message = Some(("The start must be before the end".into(), WARN));
                 }
-                "end" if !self.cut.segs.set_end(i, pos, dur) => {
+                "end" if !self.cut.segs.set_end(i, end, dur) => {
                     self.message = Some(("The end must be after the start".into(), WARN));
                 }
                 _ => {}
@@ -1289,7 +1423,11 @@ impl App {
             if ui.add_enabled(has, egui::Button::new("Sort by time")).clicked() {
                 self.cut.segs.sort_by_time();
             }
-            if ui.add_enabled(has && !self.cut.index.keyframes.is_empty(), egui::Button::new("🔑 Snap starts to keyframes")).on_hover_text("Move every start back to its keyframe: a lossless export is then exactly what is marked").clicked() {
+            if ui
+                .add_enabled(has && !self.cut.index.keyframes.is_empty(), egui::Button::new("🔑 Snap starts to keyframes"))
+                .on_hover_text("Move every start back to its keyframe: a lossless export is then exactly what is marked")
+                .clicked()
+            {
                 let keys = self.cut.index.keyframes.clone();
                 self.cut.segs.snap_to_keyframes(&keys);
             }
@@ -1304,35 +1442,48 @@ impl App {
         ui.add_space(8.0);
         ui.separator();
         ui.label(RichText::new("Export").size(16.0).strong());
-        let smart_ok = self.cut.details.as_ref().map(cut::smart_cut_possible).unwrap_or(false);
+        let smart_ok = self.cut.details.as_ref().map(|d| cut::smart_cut_possible(d, &self.cut.index)).unwrap_or(false);
         ui.radio_value(&mut self.cut.mode, CutMode::Keyframe, "Lossless (no re-encoding)").on_hover_text("Instant and perfect quality. A part starts on the keyframe at or before its start.");
         ui.add_enabled_ui(smart_ok, |ui| {
             ui.radio_value(&mut self.cut.mode, CutMode::Smart, "Smart cut (exact start, beta)")
                 .on_hover_text("Re-encodes only from the start to the next keyframe (H.264 and HEVC) and copies the rest. Some players may show a short glitch where the two meet.")
-                .on_disabled_hover_text("Needs H.264 or HEVC video");
+                .on_disabled_hover_text(if self.cut.index.open_gop { "Not for this video: its keyframes lean on the pictures before them (open GOP)" } else { "Needs H.264 or HEVC video" });
         });
         let fmt_name = self.current.name.clone();
-        ui.radio_value(&mut self.cut.mode, CutMode::Exact, format!("Re-encode exactly: {}", fmt_name)).on_hover_text("Uses the format chosen in Convert, with the graphics card when it can. Exact but slower; one sound track.");
+        ui.radio_value(&mut self.cut.mode, CutMode::Exact, format!("Re-encode exactly: {}", fmt_name))
+            .on_hover_text("Uses the format chosen in Convert, with the graphics card when it can. Exact but slower; one sound track.");
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.cut.joining, Joining::OneFile, "One file (parts joined)");
             ui.selectable_value(&mut self.cut.joining, Joining::PerPart, "One file per part");
         });
+        if self.cut.mode != CutMode::Exact && self.cut.joining == Joining::OneFile && self.cut.index.open_gop && parts.len() > 1 {
+            ui.label(RichText::new(format!("⚠ {}", cut::OPEN_GOP_NOTE)).color(WARN).size(11.0));
+        }
         if self.cut.mode != CutMode::Exact {
             ui.horizontal(|ui| {
                 ui.label("Container");
                 let cur = self.cut.container.unwrap_or(Container::Mkv);
-                let mut sel = cur;
-                egui::ComboBox::from_id_salt("cut-container").selected_text(sel.label()).width(200.0).show_ui(ui, |ui| {
+                let own_type = self.cut.details.as_ref().zip(self.cut.path.as_ref()).and_then(|(d, p)| cut::sound_type(d, p));
+                let own_label = |e: &str| format!("{} (as it is)", e.to_uppercase());
+                // `None` = the sound file's own type.
+                let mut sel = if self.cut.sound_ext.is_some() { None } else { Some(cur) };
+                let before = sel;
+                let shown = self.cut.sound_ext.as_deref().map(own_label).unwrap_or_else(|| cur.label().to_string());
+                egui::ComboBox::from_id_salt("cut-container").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+                    if let Some(e) = &own_type {
+                        ui.selectable_value(&mut sel, None, own_label(e));
+                    }
                     for c in CONTAINERS {
-                        ui.selectable_value(&mut sel, c, c.label());
+                        ui.selectable_value(&mut sel, Some(c), c.label());
                     }
                 });
-                if sel != cur {
-                    self.cut.container = Some(sel);
+                if sel != before {
+                    self.cut.sound_ext = if sel.is_none() { own_type } else { None };
+                    self.cut.container = sel.or(self.cut.container);
                 }
             });
-            if self.cut.joining == Joining::OneFile {
+            if self.cut.joining == Joining::OneFile && self.cut.sound_ext.is_none() {
                 ui.checkbox(&mut self.cut.chapters, "Chapters named after the parts");
             }
             // Tracks to keep.
@@ -1394,5 +1545,27 @@ impl App {
         }
         ui.add_space(6.0);
         ui.label(RichText::new(KEYS_HELP).weak().size(11.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playing_the_parts_follows_the_export_order() {
+        let p = |a: f64, b: f64| cut::Segment::new(a, b, "x");
+        // Later part first, then two that overlap, then one that touches the last.
+        let parts = [p(20.0, 25.0), p(5.0, 10.0), p(8.0, 12.0), p(12.0, 14.0)];
+        assert_eq!(follow_parts(&parts, Some(0), 22.0), Follow::Stay(0));
+        assert_eq!(follow_parts(&parts, Some(0), 25.0), Follow::Jump(1));
+        assert_eq!(follow_parts(&parts, Some(1), 9.0), Follow::Stay(1), "also inside the next part");
+        assert_eq!(follow_parts(&parts, Some(1), 10.01), Follow::Jump(2), "the overlap is played twice, as exported");
+        assert_eq!(follow_parts(&parts, Some(2), 12.0), Follow::Stay(3));
+        assert_eq!(follow_parts(&parts, Some(3), 14.0), Follow::Stop);
+        assert_eq!(follow_parts(&parts, None, 6.0), Follow::Stay(1));
+        assert_eq!(follow_parts(&parts, None, 15.0), Follow::Jump(0));
+        assert_eq!(follow_parts(&parts, None, 30.0), Follow::Stop);
+        assert_eq!(follow_parts(&[], Some(0), 1.0), Follow::Stop);
     }
 }

@@ -82,7 +82,18 @@ fn make_tracks(dir: &Path, clip: &Path, out: &Path) -> Option<()> {
     a.extend([s("-map"), s("0:v"), s("-map"), s("0:a"), s("-map"), s("[dub]"), s("-map"), s("[com]"), s("-map"), s("2:s"), s("-map"), s("3:s"), s("-map_chapters"), s("4")]);
     a.extend([s("-c:v"), s("copy"), s("-c:a:0"), s("copy"), s("-c:a:1"), s("ac3"), s("-b:a:1"), s("192k"), s("-c:a:2"), s("libopus"), s("-b:a:2"), s("64k"), s("-c:s"), s("srt")]);
     a.extend([s("-metadata:s:a:0"), s("language=eng"), s("-metadata:s:a:0"), s("title=Original"), s("-metadata:s:a:1"), s("language=ckb"), s("-metadata:s:a:1"), s("title=Kurdish dub")]);
-    a.extend([s("-metadata:s:a:2"), s("language=eng"), s("-metadata:s:a:2"), s("title=Director's commentary"), s("-metadata:s:s:0"), s("language=eng"), s("-metadata:s:s:1"), s("language=ckb"), s("-metadata:s:s:1"), s("title=کوردی")]);
+    a.extend([
+        s("-metadata:s:a:2"),
+        s("language=eng"),
+        s("-metadata:s:a:2"),
+        s("title=Director's commentary"),
+        s("-metadata:s:s:0"),
+        s("language=eng"),
+        s("-metadata:s:s:1"),
+        s("language=ckb"),
+        s("-metadata:s:s:1"),
+        s("title=کوردی"),
+    ]);
     a.extend([s("-disposition:a:0"), s("default"), s("-disposition:a:1"), s("0"), s("-disposition:a:2"), s("0"), s("-disposition:s:0"), s("0"), s("-disposition:s:1"), s("forced")]);
     a.extend([s("-attach"), p(&cover), s("-metadata:s:t:0"), s("mimetype=image/jpeg"), s("-metadata:s:t:0"), s("filename=cover.jpg")]);
     a.extend([s("-attach"), p(&notes), s("-metadata:s:t:1"), s("mimetype=text/plain"), s("-metadata:s:t:1"), s("filename=festival-notes.txt")]);

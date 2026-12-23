@@ -21,6 +21,9 @@ pub(super) enum SplitKind {
     Times,
 }
 
+/// A file that was read: for which main file, what for, and what is in it.
+type Arrival = (u64, Purpose, PathBuf, Details);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Purpose {
     Main,
@@ -37,7 +40,12 @@ pub(super) struct TracksState {
     pub container: Container,
     pub out_name: String,
     pub out_dir: Option<PathBuf>,
-    inbox: Arc<Mutex<Vec<(Purpose, PathBuf, Details)>>>,
+    inbox: Arc<Mutex<Vec<Arrival>>>,
+    /// Counts the main files opened: results for an earlier one are dropped.
+    round: u64,
+    /// The main file is still being read; tracks that were read faster wait here.
+    main_pending: bool,
+    early: Vec<(PathBuf, Details)>,
     pending: usize,
     pub index: Option<PacketIndex>,
     index_inbox: Arc<Mutex<Option<(PathBuf, PacketIndex)>>>,
@@ -65,6 +73,9 @@ impl Default for TracksState {
             out_name: String::new(),
             out_dir: None,
             inbox: Arc::new(Mutex::new(vec![])),
+            round: 0,
+            main_pending: false,
+            early: vec![],
             pending: 0,
             index: None,
             index_inbox: Arc::new(Mutex::new(None)),
@@ -124,13 +135,13 @@ fn kind_color(k: Kind) -> Color32 {
 impl App {
     fn tracks_probe(&mut self, purpose: Purpose, path: PathBuf) {
         self.tracks.pending += 1;
-        let (inbox, ctx) = (self.tracks.inbox.clone(), self.ctx.clone());
+        let (inbox, ctx, round) = (self.tracks.inbox.clone(), self.ctx.clone(), self.tracks.round);
         if !self.live {
             return;
         }
         std::thread::spawn(move || {
             let d = if purpose == Purpose::Join { media::inspect_for_join(&path) } else { media::inspect(&path) };
-            inbox.lock().unwrap().push((purpose, path, d));
+            inbox.lock().unwrap().push((round, purpose, path, d));
             ctx.request_repaint();
         });
     }
@@ -142,6 +153,9 @@ impl App {
         self.tracks.chapters = Chapters::Keep;
         self.tracks.index = None;
         self.tracks.index_loading = false;
+        self.tracks.round += 1;
+        self.tracks.main_pending = true;
+        self.tracks.early.clear();
         self.tracks_probe(Purpose::Main, path);
     }
 
@@ -156,13 +170,15 @@ impl App {
                 }
             }
             _ => {
-                let mut it = files.into_iter();
-                if self.tracks.inputs.is_empty() {
-                    if let Some(f) = it.next() {
-                        self.tracks_open_main(f);
-                    }
+                let mut files = files;
+                if self.tracks.inputs.is_empty() && !self.tracks.main_pending && !files.is_empty() {
+                    // A film dropped together with its subtitles, fonts or chapters is the main file.
+                    let side = |p: &PathBuf| is_subtitle(p) || !is_media(p);
+                    let i = files.iter().position(|p| !side(p)).unwrap_or(0);
+                    let main = files.remove(i);
+                    self.tracks_open_main(main);
                 }
-                for f in it {
+                for f in files {
                     self.tracks_add_file(f);
                 }
             }
@@ -210,6 +226,7 @@ impl App {
     fn tracks_arrived(&mut self, purpose: Purpose, path: PathBuf, d: Details) {
         match purpose {
             Purpose::Main => {
+                self.tracks.main_pending = false;
                 if !d.ok {
                     self.message = Some((format!("Can't read {}: {}", file_name(&path), d.error), BAD));
                     return;
@@ -225,8 +242,15 @@ impl App {
                 if self.tracks.join_name.is_empty() {
                     self.tracks.join_name = format!("{} (joined)", stem);
                 }
+                for (path, d) in std::mem::take(&mut self.tracks.early) {
+                    self.tracks_arrived(Purpose::AddTracks, path, d);
+                }
             }
             Purpose::AddTracks => {
+                if self.tracks.main_pending {
+                    self.tracks.early.push((path, d));
+                    return;
+                }
                 if self.tracks.inputs.is_empty() {
                     self.tracks_arrived(Purpose::Main, path, d);
                     return;
@@ -264,8 +288,11 @@ impl App {
 
     pub(super) fn tracks_poll(&mut self) {
         let arrived: Vec<_> = std::mem::take(&mut *self.tracks.inbox.lock().unwrap());
-        for (purpose, path, d) in arrived {
+        for (round, purpose, path, d) in arrived {
             self.tracks.pending = self.tracks.pending.saturating_sub(1);
+            if purpose != Purpose::Join && round != self.tracks.round {
+                continue;
+            }
             self.tracks_arrived(purpose, path, d);
         }
         if let Some((path, idx)) = self.tracks.index_inbox.lock().unwrap().take() {
@@ -276,11 +303,11 @@ impl App {
         }
         // Splitting needs the keyframes (and, by size, where the bytes are).
         if self.workspace == Workspace::Tracks && self.tracks.tab == TracksTab::Split && self.tracks.index.is_none() && !self.tracks.index_loading && self.live {
-            if let Some((p, v)) = self.tracks.main().map(|m| (m.path.clone(), m.details.video().map(|v| v.index))) {
+            if let Some((p, v, start)) = self.tracks.main().map(|m| (m.path.clone(), m.details.video().map(|v| v.index), m.details.start)) {
                 self.tracks.index_loading = true;
                 let (inbox, ctx) = (self.tracks.index_inbox.clone(), self.ctx.clone());
                 std::thread::spawn(move || {
-                    let idx = media::scan_packets(&p, v);
+                    let idx = media::scan_packets(&p, v, start);
                     *inbox.lock().unwrap() = Some((p, idx));
                     ctx.request_repaint();
                 });
@@ -489,7 +516,11 @@ impl App {
                         colored(ui, &format!("Added: {}", name), ui.visuals().text_color());
                         ui.label("delay");
                         let mut ms = self.tracks.inputs[k].delay * 1000.0;
-                        if ui.add(egui::DragValue::new(&mut ms).speed(10.0).suffix(" ms").range(-600_000.0..=600_000.0)).on_hover_text("Moves this file's tracks later (or earlier, negative) to line them up").changed() {
+                        if ui
+                            .add(egui::DragValue::new(&mut ms).speed(10.0).suffix(" ms").range(-600_000.0..=600_000.0))
+                            .on_hover_text("Moves this file's tracks later (or earlier, negative) to line them up")
+                            .changed()
+                        {
                             self.tracks.inputs[k].delay = ms / 1000.0;
                         }
                     });
@@ -688,7 +719,8 @@ impl App {
         };
         let times = self.tracks.split_by().map(|b| mux::split_times(&b, &d, &idx)).unwrap_or_default();
         // Each part really starts on the keyframe at or after its time.
-        let starts: Vec<f64> = std::iter::once(0.0).chain(times.iter().map(|t| if idx.keyframes.is_empty() { *t } else { idx.keyframes.iter().cloned().find(|k| *k >= *t - 0.001).unwrap_or(*t) })).collect();
+        let times = mux::land_on_keyframes(&times, &idx.keyframes);
+        let starts: Vec<f64> = std::iter::once(0.0).chain(times.iter().copied()).collect();
         let bytes_at = |t: f64| -> u64 {
             let i = idx.keyframes.partition_point(|k| *k < t - 0.001);
             if i < idx.bytes_before_key.len() {
@@ -728,9 +760,10 @@ impl App {
 
     pub(super) fn tracks_split(&mut self, times: &[f64]) {
         let Some(m) = self.tracks.main().cloned() else { return };
+        let keys = self.tracks.index.as_ref().map(|i| i.keyframes.clone()).unwrap_or_default();
         let c = self.tracks.split_container.or_else(|| Container::from_path(&m.path)).unwrap_or(Container::Mkv);
         let out = self.tracks.out_dir_for(&m.path);
-        match mux::plan_split(&m.path, &m.details, times, c, &out, false) {
+        match mux::plan_split(&m.path, &m.details, times, &keys, c, &out, false) {
             Ok((op, notes)) => self.queue_ops(vec![op], &notes),
             Err(e) => self.message = Some((e, WARN)),
         }
@@ -768,7 +801,13 @@ impl App {
                 match d {
                     Some(d) => {
                         ui.label(engine::fmt_time(d.duration));
-                        let sum = d.streams.iter().filter(|s| matches!(s.kind, Kind::Video | Kind::Audio) && !s.cover).map(|s| format!("{} {}", s.kind.icon(), s.codec_name())).collect::<Vec<_>>().join("  ");
+                        let sum = d
+                            .streams
+                            .iter()
+                            .filter(|s| matches!(s.kind, Kind::Video | Kind::Audio) && !s.cover)
+                            .map(|s| format!("{} {}", s.kind.icon(), s.codec_name()))
+                            .collect::<Vec<_>>()
+                            .join("  ");
                         let extra = d.video().map(|v| format!("  {}×{}", v.width, v.height)).unwrap_or_default();
                         ui.label(format!("{}{}", sum, extra));
                     }

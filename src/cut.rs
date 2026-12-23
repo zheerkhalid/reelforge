@@ -3,7 +3,7 @@
 //! or re-encoded exactly with one of ReelForge's formats.
 
 use crate::engine::{self, JobInput, JobSpec, MediaInfo};
-use crate::media::{self, Container, Details, Fit, Kind, EPS};
+use crate::media::{self, Container, Details, Fit, Kind, PacketIndex, EPS};
 use crate::ops::{Finish, Op, Step};
 use crate::profiles::Profile;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// Shortest part that can be marked (one frame at 25 fps).
 pub const MIN_LEN: f64 = 0.04;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub start: f64,
     pub end: f64,
@@ -38,6 +38,8 @@ pub struct Segments {
     pub selected: Option<usize>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// The part whose name is being typed: that is one step to undo, not one per letter.
+    renaming: Option<usize>,
 }
 
 impl Segments {
@@ -52,6 +54,7 @@ impl Segments {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.renaming = None;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -61,6 +64,7 @@ impl Segments {
         !self.redo.is_empty()
     }
     pub fn undo(&mut self) -> bool {
+        self.renaming = None;
         match self.undo.pop() {
             Some(s) => {
                 self.redo.push((std::mem::take(&mut self.list), self.selected));
@@ -71,6 +75,7 @@ impl Segments {
         }
     }
     pub fn redo(&mut self) -> bool {
+        self.renaming = None;
         match self.redo.pop() {
             Some(s) => {
                 self.undo.push((std::mem::take(&mut self.list), self.selected));
@@ -130,7 +135,10 @@ impl Segments {
     pub fn rename(&mut self, i: usize, name: &str) {
         if let Some(s) = self.list.get(i) {
             if s.name != name {
-                self.save();
+                if self.renaming != Some(i) {
+                    self.save();
+                    self.renaming = Some(i);
+                }
                 self.list[i].name = name.to_string();
             }
         }
@@ -231,6 +239,12 @@ impl Segments {
         }
     }
 
+    /// Starts with these parts, without anything to undo.
+    pub fn begin_with(&mut self, list: Vec<Segment>) {
+        *self = Segments { list, ..Default::default() };
+        self.selected = if self.list.is_empty() { None } else { Some(0) };
+    }
+
     /// Replaces everything at once (loading, tests).
     pub fn set(&mut self, list: Vec<Segment>) {
         self.save();
@@ -287,6 +301,8 @@ pub struct ExportOptions {
     pub joining: Joining,
     /// Output container (`None`: the source's, or MKV when that cannot be written).
     pub container: Option<Container>,
+    /// Sound files: write the parts as this file type ("mp3") instead of into a container.
+    pub sound_ext: Option<String>,
     /// Stream indexes to keep.
     pub streams: Vec<usize>,
     pub out_dir: PathBuf,
@@ -309,7 +325,7 @@ pub struct Encode {
 pub struct Source<'a> {
     pub path: &'a Path,
     pub details: &'a Details,
-    pub keys: &'a [f64],
+    pub index: &'a PacketIndex,
 }
 
 /// What will be written, for the confirm step and the job list.
@@ -321,9 +337,13 @@ pub struct Plan {
     pub notes: Vec<String>,
 }
 
-fn t3(v: f64) -> String {
-    format!("{:.3}", v.max(0.0))
+fn t4(v: f64) -> String {
+    format!("{:.4}", v.max(0.0))
 }
+
+/// Times are compared this far before a picture's own time: files store
+/// times rounded to the millisecond, pictures are at least 4 ms apart.
+const SLACK: f64 = 0.002;
 
 fn sv(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -343,13 +363,44 @@ pub fn real_start(keys: &[f64], t: f64) -> f64 {
     media::key_at_or_before(keys, t).unwrap_or(0.0)
 }
 
-/// The `-ss` to give before `-i` so a stream copy starts exactly on keyframe `k`.
-/// FFmpeg seeks to the keyframe at or before the time, and for some formats
-/// (MKV, TS…) with B-frames it first moves the time back by 3/23 s; going a
-/// little past the keyframe makes both land on it.
-pub fn seek_for_key(keys: &[f64], k: f64) -> f64 {
-    let gap = media::key_after(keys, k).map(|n| n - k).unwrap_or(1.0);
-    k + (gap * 0.5).min(0.15)
+/// Where a copied part marked to end at `t` really ends: the picture can only
+/// stop where no picture is left that needs a later one, so with B-frames the
+/// end moves by a picture or two. Never at or before `from`.
+pub fn real_end(ends: &[f64], from: f64, t: f64) -> f64 {
+    ends.iter().copied().filter(|e| *e > from + EPS).min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs())).filter(|e| (e - t).abs() < 1.0).unwrap_or(t)
+}
+
+/// The `-ss` to give before `-i` for a copy that starts on keyframe `k`: well
+/// before it, because FFmpeg lands on a different keyframe in every format.
+/// What comes before `k` is dropped by [`only_between`].
+fn seek_before(k: f64) -> f64 {
+    let ss = k - 1.0;
+    if ss < 0.05 {
+        0.0
+    } else {
+        ss
+    }
+}
+
+/// A bitstream filter that keeps only the packets shown from `a` up to `b`
+/// (file times), for an input opened with `-ss ss`.
+fn only_between(ss: f64, a: f64, b: Option<f64>) -> String {
+    let mut drop = format!("lt(pts*tb\\,{:.4})", a - ss - SLACK);
+    if let Some(b) = b {
+        drop.push_str(&format!("+gte(pts*tb\\,{:.4})", b - ss - SLACK));
+    }
+    format!("noise=drop={}", drop)
+}
+
+/// Shown when parts of an open-GOP video are joined without re-encoding.
+pub const OPEN_GOP_NOTE: &str =
+    "This video's keyframes lean on the pictures before them (open GOP): where parts meet, a few pictures may look damaged. Use Re-encode, or one file per part, for a clean result";
+
+/// File types a sound file can be cut in without changing the type.
+pub fn sound_type(d: &Details, path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    let known = ["mp3", "m4a", "m4b", "aac", "flac", "wav", "ogg", "opus", "wma", "ac3", "eac3", "mp2", "mka"];
+    (d.video().is_none() && d.count(Kind::Audio) == 1 && known.contains(&ext.as_str())).then_some(ext)
 }
 
 /// Encoder settings that match the source picture, for smart cut.
@@ -380,8 +431,15 @@ fn matching_encoder(v: &media::Stream) -> Option<Vec<String>> {
 }
 
 /// Whether smart cut can be used for this file's video.
-pub fn smart_cut_possible(d: &Details) -> bool {
-    d.video().map(|v| matching_encoder(v).is_some()).unwrap_or(false)
+pub fn smart_cut_possible(d: &Details, idx: &PacketIndex) -> bool {
+    // With open GOPs the copied pictures refer to ones that were re-encoded.
+    !idx.open_gop && d.video().map(|v| matching_encoder(v).is_some()).unwrap_or(false)
+}
+
+/// The picture's packets with their settings in front of every keyframe, so a
+/// newly encoded piece and a copied one can follow each other.
+pub fn in_band(codec: &str) -> String {
+    format!("{}_mp4toannexb,dump_extra=freq=keyframe", codec)
 }
 
 fn container_for(src: &Path, opts: &ExportOptions) -> Container {
@@ -416,6 +474,16 @@ fn stream_args(d: &Details, keep: &[usize], c: Container, input: usize, notes: &
     a
 }
 
+/// How a sound file's own track is written. FLAC keeps its total length in the
+/// header, which a plain copy would leave wrong, and PCM comes in big blocks;
+/// writing them anew is just as lossless and cuts to the sample.
+fn sound_encoder(d: &Details) -> String {
+    match d.streams.iter().find(|s| s.kind == Kind::Audio).map(|s| s.codec.as_str()) {
+        Some(c) if c == "flac" || (c.starts_with("pcm_") && !c.contains("bluray") && !c.contains("dvd")) => c.to_string(),
+        _ => "copy".into(),
+    }
+}
+
 fn container_tail(c: Container) -> Vec<String> {
     match c {
         Container::Mp4 | Container::Mov => sv(&["-movflags", "+faststart"]),
@@ -441,14 +509,20 @@ fn strip_runner_args(args: Vec<String>) -> Vec<String> {
 /// The steps that write one part to `{work}/<name>`. Returns the steps and
 /// the length the part will really have.
 #[allow(clippy::too_many_arguments)]
-fn part_steps(src: &Source, seg: &Segment, n: usize, opts: &ExportOptions, enc: Option<&Encode>, c: Container, name: &str, notes: &mut Vec<String>) -> Result<(Vec<Step>, f64), String> {
+fn part_steps(
+    src: &Source,
+    seg: &Segment,
+    n: usize,
+    opts: &ExportOptions,
+    enc: Option<&Encode>,
+    c: Container,
+    name: &str,
+    in_pieces: bool,
+    notes: &mut Vec<String>,
+) -> Result<(Vec<Step>, f64), String> {
     let d = src.details;
     let path = src.path.to_string_lossy().to_string();
     let to_end = seg.end >= d.duration - EPS || d.duration <= 0.0;
-    // A copied picture with B-frames would run on a few frames past the end
-    // (FFmpeg stops by decoding order): stop reading that much earlier.
-    let reorder = d.video().filter(|v| opts.streams.contains(&v.index) && v.delay > 0 && v.fps > 0.0).map(|v| v.delay.min(4) as f64 / v.fps).unwrap_or(0.0);
-    let copy_end = seg.end - reorder;
     let mut steps = Vec::new();
     match opts.mode {
         CutMode::Exact => {
@@ -472,26 +546,49 @@ fn part_steps(src: &Source, seg: &Segment, n: usize, opts: &ExportOptions, enc: 
             Ok((steps, seg.len()))
         }
         CutMode::Keyframe | CutMode::Smart => {
-            let keys = src.keys;
+            let keys = &src.index.keyframes[..];
+            let has_picture = d.video().map(|v| opts.streams.contains(&v.index)).unwrap_or(false);
             let k0 = if keys.is_empty() { seg.start } else { real_start(keys, seg.start) };
             let on_key = keys.is_empty() || (seg.start - k0).abs() < EPS * 2.0 || seg.start <= EPS;
-            let smart = opts.mode == CutMode::Smart && !on_key;
+            let smart = opts.mode == CutMode::Smart && has_picture && !keys.is_empty() && (!on_key || in_pieces);
             if !smart {
                 // Lossless: one stream copy from the keyframe.
                 let mut a: Vec<String> = Vec::new();
-                if k0 > EPS {
-                    let ss = if keys.is_empty() { k0 } else { seek_for_key(keys, k0) };
-                    a.extend(["-ss".into(), t3(ss)]);
+                let end = if to_end {
+                    None
+                } else if has_picture {
+                    Some(real_end(&src.index.ends, k0, seg.end))
+                } else {
+                    Some(seg.end)
+                };
+                let ss = seek_before(k0);
+                if ss > EPS {
+                    a.extend(["-ss".into(), t4(ss)]);
                 }
-                if !to_end {
-                    a.extend(["-to".into(), t3(copy_end)]);
+                if let Some(e) = end {
+                    a.extend(["-to".into(), t4(e)]);
                 }
                 a.extend(["-i".into(), path.clone()]);
-                a.extend(stream_args(d, &opts.streams, c, 0, notes));
+                if opts.sound_ext.is_some() {
+                    let s = d.streams.iter().find(|s| s.kind == Kind::Audio && opts.streams.contains(&s.index)).ok_or("Keep a sound track")?;
+                    a.extend(["-map".into(), format!("0:{}", s.index), "-c:a".into(), sound_encoder(d)]);
+                    if sound_encoder(d) == "copy" {
+                        a.extend(["-bsf:0".into(), only_between(ss, k0, end)]);
+                    } else if ss > 0.0 {
+                        a.extend(["-ss".into(), t4(k0 - ss)]);
+                    }
+                } else {
+                    a.extend(stream_args(d, &opts.streams, c, 0, notes));
+                    if k0 > EPS {
+                        for i in 0..a.iter().filter(|x| *x == "-map").count() {
+                            a.extend([format!("-bsf:{}", i), only_between(ss, k0, end)]);
+                        }
+                    }
+                    a.extend(container_tail(c));
+                }
                 a.extend(sv(&["-map_metadata", "0", "-map_chapters", "-1", "-avoid_negative_ts", "make_zero"]));
-                a.extend(container_tail(c));
                 a.push(format!("{{work}}/{}", name));
-                let real_len = seg.end.min(if d.duration > 0.0 { d.duration } else { seg.end }) - k0;
+                let real_len = end.unwrap_or(d.duration) - k0;
                 steps.push(Step { label: format!("Part {}: copying", n), args: a, duration: real_len, ..Default::default() });
                 return Ok((steps, real_len));
             }
@@ -499,31 +596,67 @@ fn part_steps(src: &Source, seg: &Segment, n: usize, opts: &ExportOptions, enc: 
             // copy the rest, and cut the other tracks exactly.
             let v = d.video().ok_or("Smart cut needs a video track")?;
             let enc_args = matching_encoder(v).ok_or("Smart cut works with H.264 and HEVC video only")?;
-            let vk = media::key_after(keys, seg.start).filter(|k| *k < seg.end - EPS);
-            let head_end = vk.unwrap_or(seg.end);
-            let mut a = vec!["-ss".to_string(), t3(seg.start)];
-            if !(vk.is_none() && to_end) {
-                a.extend(["-to".into(), t3(head_end)]);
-            }
-            a.extend(["-i".into(), path.clone(), "-map".into(), format!("0:{}", v.index), "-an".into(), "-sn".into(), "-dn".into()]);
-            a.extend(enc_args);
-            a.extend(sv(&["-f", "mpegts"]));
-            a.push(format!("{{work}}/p{}_head.ts", n));
-            steps.push(Step { label: format!("Part {}: re-encoding up to the first keyframe", n), args: a, duration: head_end - seg.start, ..Default::default() });
-            let mut list = format!("file 'p{}_head.ts'\nduration {:.6}\n", n, head_end - seg.start);
-            if let Some(k) = vk {
-                let mut a = vec!["-ss".to_string(), t3(seek_for_key(keys, k))];
-                if !to_end {
-                    a.extend(["-to".into(), t3(copy_end)]);
+            // The first keyframe from the mark on, and where the copy after it ends.
+            let tail = if on_key { Some(k0) } else { media::key_after(keys, seg.start) }.filter(|k| *k < seg.end - EPS).and_then(|k| {
+                let e = if to_end { d.duration } else { real_end(&src.index.ends, seg.start, seg.end) };
+                (e > k + EPS).then_some((k, e))
+            });
+            // Without one the whole part is re-encoded.
+            let (head_end, end) = tail.unwrap_or((seg.end, seg.end));
+            let mut list = String::new();
+            if !on_key || tail.is_none() {
+                // Decoded from the keyframe before the mark (read from well ahead of
+                // it) and trimmed to the picture.
+                let ss = seek_before(k0);
+                let mut a = vec!["-noautorotate".to_string(), "-copyts".into()];
+                if ss > 0.0 {
+                    a.extend(["-ss".into(), t4(ss)]);
                 }
-                a.extend(["-i".into(), path.clone(), "-map".into(), format!("0:{}", v.index), "-c".into(), "copy".into(), "-f".into(), "mpegts".into(), format!("{{work}}/p{}_tail.ts", n)]);
-                steps.push(Step { label: format!("Part {}: copying the rest of the picture", n), args: a, duration: seg.end - k, ..Default::default() });
-                list.push_str(&format!("file 'p{}_tail.ts'\n", n));
+                let mut trim = format!("trim=start={:.4}", d.start + seg.start - SLACK);
+                if !(tail.is_none() && to_end) {
+                    a.extend(["-to".into(), t4(head_end + 0.5)]);
+                    trim.push_str(&format!(":end={:.4}", d.start + head_end - SLACK));
+                }
+                a.extend(["-i".into(), path.clone(), "-map".into(), format!("0:{}", v.index), "-an".into(), "-sn".into(), "-dn".into()]);
+                a.extend(["-vf".into(), format!("{},setpts=PTS-STARTPTS", trim)]);
+                a.extend(enc_args);
+                a.extend(["-bsf:v".into(), in_band(&v.codec), format!("{{work}}/p{}_head.mkv", n)]);
+                steps.push(Step { label: format!("Part {}: re-encoding up to the first keyframe", n), args: a, duration: head_end - seg.start, ..Default::default() });
+                list.push_str(&format!("file '{{work}}/p{}_head.mkv'\nduration {:.6}\n", n, head_end - seg.start));
+            }
+            if let Some((k, e)) = tail {
+                let ss = seek_before(k);
+                // `-copyts`: with the picture alone, FFmpeg would count some files
+                // (.ts) from the picture's start instead of the file's.
+                let mut a = vec!["-copyts".to_string()];
+                if ss > 0.0 {
+                    a.extend(["-ss".to_string(), t4(ss)]);
+                }
+                if !to_end {
+                    a.extend(["-to".into(), t4(e)]);
+                }
+                a.extend(["-i".into(), path.clone(), "-map".into(), format!("0:{}", v.index), "-c".into(), "copy".into()]);
+                a.extend(["-bsf:v".into(), format!("{},{}", only_between(-d.start, k, (!to_end).then_some(e)), in_band(&v.codec))]);
+                a.extend(["-avoid_negative_ts".into(), "make_zero".into(), format!("{{work}}/p{}_tail.mkv", n)]);
+                steps.push(Step { label: format!("Part {}: copying the rest of the picture", n), args: a, duration: e - k, ..Default::default() });
+                list.push_str(&format!("file '{{work}}/p{}_tail.mkv'\n", n));
             }
             let vid = format!("p{}_video.mkv", n);
             steps.push(Step {
                 label: format!("Part {}: joining the picture", n),
-                args: vec!["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), format!("{{work}}/p{}_list.txt", n), "-map".into(), "0:v".into(), "-c".into(), "copy".into(), format!("{{work}}/{}", vid)],
+                args: vec![
+                    "-f".into(),
+                    "concat".into(),
+                    "-safe".into(),
+                    "0".into(),
+                    "-i".into(),
+                    format!("{{work}}/p{}_list.txt", n),
+                    "-map".into(),
+                    "0:v".into(),
+                    "-c".into(),
+                    "copy".into(),
+                    format!("{{work}}/{}", vid),
+                ],
                 duration: 0.05,
                 files: vec![(format!("p{}_list.txt", n), list)],
                 ..Default::default()
@@ -533,20 +666,32 @@ fn part_steps(src: &Source, seg: &Segment, n: usize, opts: &ExportOptions, enc: 
             for s in d.streams.iter().filter(|s| opts.streams.contains(&s.index) && s.index != v.index && !matches!(s.kind, Kind::Audio | Kind::Subtitle)) {
                 notes.push(format!("{} track {} is left out by smart cut", s.kind.label(), s.index));
             }
-            let mut final_args: Vec<String> = vec!["-i".into(), format!("{{work}}/{}", vid)];
+            // `-copyts`: sound or subtitles that begin a little (or much) after the
+            // mark keep their distance instead of being moved to the very start.
+            let mut final_args: Vec<String> = vec!["-copyts".into()];
+            if v.rotation != 0 {
+                final_args.extend(["-display_rotation".into(), v.rotation.to_string()]);
+            }
+            final_args.extend(["-i".into(), format!("{{work}}/{}", vid)]);
             if !others.is_empty() {
-                let mut a = vec!["-ss".to_string(), t3(seg.start)];
+                // As above: the file's own times, and only what lies between the marks.
+                let ss = seek_before(seg.start);
+                let mut a = vec!["-copyts".to_string()];
+                if ss > 0.0 {
+                    a.extend(["-ss".into(), t4(ss)]);
+                }
                 if !to_end {
-                    a.extend(["-to".into(), t3(seg.end)]);
+                    a.extend(["-to".into(), t4(end)]);
                 }
                 a.extend(["-i".into(), path.clone()]);
                 for s in &others {
                     a.extend(["-map".into(), format!("0:{}", s.index)]);
                 }
-                a.extend(sv(&["-c", "copy", "-ss", "0"]));
+                a.extend(sv(&["-c", "copy"]));
+                a.extend(["-bsf".into(), only_between(-d.start, seg.start, (!to_end).then_some(end))]);
                 a.push(format!("{{work}}/p{}_tracks.mkv", n));
                 steps.push(Step { label: format!("Part {}: cutting sound and subtitles", n), args: a, duration: seg.len(), ..Default::default() });
-                final_args.extend(["-i".into(), format!("{{work}}/p{}_tracks.mkv", n)]);
+                final_args.extend(["-itsoffset".into(), format!("{:.4}", -(d.start + seg.start)), "-i".into(), format!("{{work}}/p{}_tracks.mkv", n)]);
             }
             // The source once more, only for its titles and languages.
             let meta_in = if others.is_empty() { 1 } else { 2 };
@@ -578,7 +723,7 @@ fn part_steps(src: &Source, seg: &Segment, n: usize, opts: &ExportOptions, enc: 
             final_args.extend(container_tail(c));
             final_args.push(format!("{{work}}/{}", name));
             steps.push(Step { label: format!("Part {}: putting it together", n), args: final_args, duration: 0.05, ..Default::default() });
-            Ok((steps, seg.len()))
+            Ok((steps, end - seg.start))
         }
     }
 }
@@ -596,44 +741,52 @@ pub fn plan_export(src: &Source, segs: &[Segment], opts: &ExportOptions, enc: Op
         (CutMode::Exact, None) => return Err("No format chosen for re-encoding".into()),
         _ => {
             let c = container_for(src.path, opts);
-            (c, c.ext().to_string())
+            (c, opts.sound_ext.clone().unwrap_or_else(|| c.ext().to_string()))
         }
     };
-    if opts.mode == CutMode::Smart && !smart_cut_possible(src.details) {
+    if opts.mode == CutMode::Smart && src.index.open_gop {
+        return Err("Smart cut does not work with this video: its keyframes lean on the pictures before them (open GOP). Use Lossless or Re-encode.".into());
+    }
+    if opts.mode == CutMode::Smart && !smart_cut_possible(src.details, src.index) {
         return Err("Smart cut works with H.264 and HEVC video only. Use Lossless or Re-encode.".into());
     }
     let mut notes = Vec::new();
     let mut plan = Plan::default();
     let stem = safe_name(&opts.stem);
+    // Joined parts must be made alike when some are partly re-encoded.
+    let in_pieces = opts.joining == Joining::OneFile && segs.len() > 1;
     let mut steps = Vec::new();
     let mut finals: Vec<(String, PathBuf)> = Vec::new();
     let mut real: Vec<(f64, String)> = Vec::new();
     for (i, seg) in segs.iter().enumerate() {
         let n = i + 1;
         let name = format!("part{:03}.{}", n, ext);
-        let (s, len) = part_steps(src, seg, n, opts, enc, c, &name, &mut notes)?;
+        let (s, len) = part_steps(src, seg, n, opts, enc, c, &name, in_pieces, &mut notes)?;
         steps.extend(s);
         real.push((len, seg.name.clone()));
         if opts.joining == Joining::PerPart {
             let label = if seg.name.is_empty() { String::new() } else { format!(" {}", safe_name(&seg.name)) };
             finals.push((name, opts.out_dir.join(format!("{} - {:02}{}.{}", stem, n, label, ext))));
         }
-        if opts.mode == CutMode::Keyframe && !src.keys.is_empty() {
-            let k = real_start(src.keys, seg.start);
+        if opts.mode == CutMode::Keyframe && !src.index.keyframes.is_empty() {
+            let k = real_start(&src.index.keyframes, seg.start);
             if seg.start - k > EPS * 2.0 {
                 notes.push(format!("{} starts {:.2} s early, on the keyframe at {}", seg.name, seg.start - k, fmt_precise(k)));
             }
         }
+    }
+    if in_pieces && opts.mode != CutMode::Exact && src.index.open_gop {
+        notes.push(OPEN_GOP_NOTE.into());
     }
     if opts.joining == Joining::OneFile {
         if segs.len() == 1 {
             finals.push(("part001.".to_string() + &ext, opts.out_dir.join(format!("{} (cut).{}", stem, ext))));
         } else {
             // Each part's real length, so the parts follow each other without gaps.
-            let list: String = real.iter().enumerate().map(|(i, (len, _))| format!("file 'part{:03}.{}'\nduration {:.6}\n", i + 1, ext, len)).collect();
+            let list: String = real.iter().enumerate().map(|(i, (len, _))| format!("file '{{work}}/part{:03}.{}'\nduration {:.6}\n", i + 1, ext, len)).collect();
             let mut a = sv(&["-f", "concat", "-safe", "0", "-i", "{work}/list.txt"]);
             let mut files = vec![("list.txt".to_string(), list)];
-            let chapters = opts.chapters && c.chapters();
+            let chapters = opts.chapters && opts.sound_ext.as_ref().map(|e| matches!(e.as_str(), "m4a" | "m4b" | "mka")).unwrap_or(c.chapters());
             if chapters {
                 let mut t = 0.0;
                 let ch: Vec<media::Chapter> = real
@@ -647,8 +800,11 @@ pub fn plan_export(src: &Source, segs: &[Segment], opts: &ExportOptions, enc: Op
                 files.push(("chapters.txt".into(), media::ffmetadata(&ch)));
                 a.extend(sv(&["-i", "{work}/chapters.txt", "-map_chapters", "1"]));
             }
-            a.extend(sv(&["-map", "0", "-c", "copy"]));
-            a.extend(container_tail(c));
+            let how = if opts.sound_ext.is_some() { sound_encoder(src.details) } else { "copy".into() };
+            a.extend(sv(&["-map", "0", "-c", &how]));
+            if opts.sound_ext.is_none() {
+                a.extend(container_tail(c));
+            }
             a.push(format!("{{work}}/joined.{}", ext));
             steps.push(Step { label: "Joining the parts".into(), args: a, duration: real.iter().map(|r| r.0).sum::<f64>() * 0.05, files, ..Default::default() });
             finals.push((format!("joined.{}", ext), opts.out_dir.join(format!("{} (cut).{}", stem, ext))));
@@ -725,6 +881,16 @@ pub mod tests {
         while s.undo() {}
         assert!(s.list.is_empty());
         assert!(!s.can_undo() && s.can_redo());
+        // Typing a name is one step.
+        let mut s = Segments::default();
+        s.add(0.0, 1.0, 9.0);
+        for n in ["I", "In", "Int", "Intro"] {
+            s.rename(0, n);
+        }
+        assert!(s.undo());
+        assert_eq!(s.list[0].name, "Part 1");
+        assert!(s.redo());
+        assert_eq!(s.list[0].name, "Intro");
         // New names never repeat.
         let mut s = Segments::default();
         s.add(0.0, 1.0, 9.0);
@@ -760,8 +926,13 @@ pub mod tests {
         assert_eq!(real_start(&k, 2.4), 2.0);
         assert_eq!(real_start(&k, 2.0), 2.0);
         assert_eq!(real_start(&[], 2.4), 2.4, "audio files cut anywhere");
-        assert!((seek_for_key(&k, 2.0) - 2.15).abs() < 1e-9);
-        assert!((seek_for_key(&[0.0, 0.1], 0.0) - 0.05).abs() < 1e-9, "never past the next keyframe");
+        // B-frames: a copy can stop only between groups of pictures.
+        let ends = [0.12, 0.24, 0.36, 9.0];
+        assert_eq!(real_end(&ends, 0.0, 0.2), 0.24);
+        assert_eq!(real_end(&ends, 0.24, 0.2), 0.36, "never empty");
+        assert_eq!(real_end(&ends, 0.0, 5.0), 5.0, "nothing near: as marked");
+        assert_eq!(real_end(&[], 0.0, 5.0), 5.0);
+        assert_eq!(only_between(1.0, 2.0, Some(3.0)), r"noise=drop=lt(pts*tb\,0.9980)+gte(pts*tb\,1.9980)");
         assert_eq!(fmt_precise(3723.4567), "1:02:03.457");
         assert_eq!(fmt_precise(5.5), "00:05.500");
         assert_eq!(safe_name("a/b:c?. "), "a_b_c_");
@@ -783,11 +954,52 @@ pub mod tests {
         let ch = dir.join("sample-chapters.txt");
         std::fs::write(&ch, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=4000\ntitle=Intro\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=10000\ntitle=Main\n").ok()?;
         let st = engine::hidden_command(ff)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=10", "-f", "lavfi", "-i", "sine=f=440:d=10", "-f", "lavfi", "-i", "sine=f=880:d=10", "-i"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=25:duration=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=880:d=10",
+                "-i",
+            ])
             .arg(&srt)
             .arg("-i")
             .arg(&ch)
-            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:s", "-map_chapters", "4", "-c:v", "libx264", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-bf", "2", "-pix_fmt", "yuv420p"])
+            .args([
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-map",
+                "3:s",
+                "-map_chapters",
+                "4",
+                "-c:v",
+                "libx264",
+                "-g",
+                "25",
+                "-keyint_min",
+                "25",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+            ])
             .args(["-c:a", "aac", "-c:s", "srt", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=kur", "-metadata:s:a:1", "title=Commentary", "-metadata:s:s:0", "language=eng"])
             .arg(&out)
             .status()
@@ -822,19 +1034,29 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&out);
         std::fs::create_dir_all(&out).ok()?;
         let d = media::inspect(&src);
-        let idx = media::scan_packets(&src, d.video().map(|v| v.index));
+        let idx = media::scan_packets(&src, d.video().map(|v| v.index), d.start);
         Some((src, out, d, idx))
     }
 
     fn opts(out: &Path, d: &Details, mode: CutMode, joining: Joining, c: Option<Container>) -> ExportOptions {
-        ExportOptions { mode, joining, container: c, streams: d.streams.iter().map(|s| s.index).collect(), out_dir: out.to_path_buf(), stem: "sample".into(), replace: false, chapters: true }
+        ExportOptions {
+            mode,
+            joining,
+            container: c,
+            sound_ext: None,
+            streams: d.streams.iter().map(|s| s.index).collect(),
+            out_dir: out.to_path_buf(),
+            stem: "sample".into(),
+            replace: false,
+            chapters: true,
+        }
     }
 
     #[test]
     fn lossless_cuts_land_on_keyframes() {
         let Some((src, out, d, idx)) = setup("keyframe") else { return };
         assert_eq!(idx.keyframes.len(), 10);
-        let source = Source { path: &src, details: &d, keys: &idx.keyframes };
+        let source = Source { path: &src, details: &d, index: &idx };
         for c in [Container::Mkv, Container::Mp4] {
             let o = opts(&out, &d, CutMode::Keyframe, Joining::PerPart, Some(c));
             // 2.4 → 5.0 really starts on the keyframe at 2.0; 6.0 → end starts exactly.
@@ -867,7 +1089,7 @@ pub mod tests {
     #[test]
     fn parts_join_into_one_file_with_chapters() {
         let Some((src, out, d, idx)) = setup("joined") else { return };
-        let source = Source { path: &src, details: &d, keys: &idx.keyframes };
+        let source = Source { path: &src, details: &d, index: &idx };
         let mut o = opts(&out, &d, CutMode::Keyframe, Joining::OneFile, None);
         o.streams.retain(|i| *i != 2); // leave out the second audio track
         let plan = plan_export(&source, &[Segment::new(1.0, 3.0, "First"), Segment::new(7.0, 9.0, "Second")], &o, None).unwrap();
@@ -886,8 +1108,8 @@ pub mod tests {
     #[test]
     fn smart_cut_is_frame_exact() {
         let Some((src, out, d, idx)) = setup("smart") else { return };
-        let source = Source { path: &src, details: &d, keys: &idx.keyframes };
-        assert!(smart_cut_possible(&d));
+        let source = Source { path: &src, details: &d, index: &idx };
+        assert!(smart_cut_possible(&d, &idx));
         for c in [Container::Mkv, Container::Mp4] {
             let o = opts(&out, &d, CutMode::Smart, Joining::PerPart, Some(c));
             // Starts between keyframes, one inside a single GOP, one on a keyframe.
@@ -913,14 +1135,14 @@ pub mod tests {
         // VP9 has no smart cut.
         let mut d2 = d.clone();
         d2.streams[0].codec = "vp9".into();
-        let s2 = Source { path: &src, details: &d2, keys: &idx.keyframes };
+        let s2 = Source { path: &src, details: &d2, index: &idx };
         assert!(plan_export(&s2, &[Segment::new(2.4, 5.0, "a")], &opts(&out, &d2, CutMode::Smart, Joining::OneFile, None), None).is_err());
     }
 
     #[test]
     fn exact_cut_reencodes_with_a_reelforge_format() {
         let Some((src, out, d, idx)) = setup("exact") else { return };
-        let source = Source { path: &src, details: &d, keys: &idx.keyframes };
+        let source = Source { path: &src, details: &d, index: &idx };
         let profile = crate::profiles::library().into_iter().find(|p| p.ext == "mp4" && p.vcodec == crate::profiles::VCodec::H264).unwrap();
         let enc = Encode { profile, info: engine::probe(&src), hw_encoder: None, hw_decode: None, threads: 0 };
         let o = opts(&out, &d, CutMode::Exact, Joining::OneFile, None);

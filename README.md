@@ -15,7 +15,7 @@ and change its **Tracks**: languages, titles, subtitles, chapters, split and joi
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-E02F7A?style=for-the-badge" />
   <img alt="Profiles" src="https://img.shields.io/badge/profiles-409-FF8A3D?style=for-the-badge" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-75%20passing-2EA44F?style=for-the-badge" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-97%20passing-2EA44F?style=for-the-badge" />
 </p>
 
 <p>
@@ -113,6 +113,8 @@ Open a video in **Cut**, mark the parts you want, and export them in seconds wit
   - **Lossless**: copies the streams, so a part can only start on a keyframe. ReelForge shows exactly where each part will really start (*Lossless starts at 00:15.680, 0.52 s earlier*) and can snap the starts to keyframes for you
   - **Smart cut** (beta): re-encodes only the few frames from your start to the next keyframe and copies the rest, so the start is exact and it is still almost lossless (H.264 and HEVC)
   - **Re-encode exactly**: frame-exact with the selected Convert profile and your graphics card
+- **Your parts are remembered**: open the same file again and the marked parts are back (kept on this PC only, *Options → General* switches it off)
+- **Sound files** too: MP3, M4A, FLAC, WAV, Opus… are cut in their own file type
 - **Convert the parts…** sends the parts to Convert as trimmed files for any of the 409 profiles
 
 <img src="docs/screenshots/cut-light.png" alt="The Cut workspace in the light look" width="860" />
@@ -124,7 +126,7 @@ Open a video in **Cut**, mark the parts you want, and export them in seconds wit
 - **Every track** of a file with codec, details, language, title, default and forced
 - **Keep, remove and reorder** tracks; **edit language** (with a list of languages), **title**, **default** and **forced**
 - **Add tracks from other files**: sound tracks, `.srt` / `.ass` / `.ssa` / `.vtt` subtitles (non-UTF-8 files are converted), with a delay for each
-- **Chapters**: keep, remove, or load from a file (FFmpeg metadata, `00:00:00.000 Title` lines or OGM); **attachments** such as fonts and covers
+- **Chapters**: keep, remove, or load from a file (FFmpeg metadata, `00:00:00.000 Title` lines, OGM or MKV XML); **attachments** such as fonts and covers
 - **Save any track on its own** (demux), or all of them at once
 - **Change the container** (MKV ↔ MP4 ↔ MOV ↔ WebM); tracks that cannot go into the new container are flagged, and text subtitles are converted for MP4 when needed
 - **Split** by size (with *FAT32*, *Email 25 MB* and other presets), by length, into equal parts, at chapters or at times you type, always on keyframes and with a preview of the parts
@@ -236,7 +238,7 @@ cargo build --release
 
 The icon is drawn in code at build time (`build.rs`, using tiny-skia) and embedded with version info. The C runtime is linked statically, so the EXE runs on a clean Windows install.
 
-`cargo test` runs 75 tests: the FFmpeg command for every kind of job, output naming, the size estimate, Kurdish text drawing, the whole window drawn without a screen in every state (with simulated key presses), and one real stop-and-clean-up conversion. The Cut and Tracks tests make small sample videos with FFmpeg (several sound and subtitle tracks, chapters) and check the results with ffprobe: where lossless cuts land, exact frame counts for smart cut and exact re-encoding, joined parts with chapters, edited and added tracks, demux and rebuild, split and join back. Tests that need FFmpeg are skipped when it is not installed; set `REELFORGE_TEST_DIR` to choose where their files go.
+`cargo test` runs 97 tests: the FFmpeg command for every kind of job, output naming, the size estimate, Kurdish text drawing, the whole window drawn without a screen in every state (with simulated key presses), and real conversions with awkward file names, stops and failures. The Cut and Tracks tests make small sample videos with FFmpeg (several sound and subtitle tracks, chapters) and check the results: where lossless cuts land, exact frame counts for smart cut and exact re-encoding, joined parts with chapters, edited and added tracks, demux and rebuild, split and join back. Some films carry a number in every picture and a beep every second, in MKV, MP4, MOV and TS, with H.264, HEVC and VP9, so the tests know exactly which pictures a cut holds and whether sound and picture stay together. Tests that need FFmpeg are skipped when it is not installed; set `REELFORGE_TEST_DIR` to choose where their files go.
 
 `ReelForge.exe --demo` opens Cut and Tracks with generated sample files (made in `%TEMP%\ReelForge-demo`, or `REELFORGE_DEMO_DIR`). `--screenshot <png> [--view convert|cut|tracks|split|join] [--light]` saves a picture of the window; `--help` lists everything.
 
@@ -257,10 +259,12 @@ src/
   ops.rs        the job queue: runs FFmpeg steps in a hidden folder, never overwrites
   player.rs     frames, playback with sound (waveOut), thumbnails and the sound wave
   demo.rs       sample files for --demo
+  memory.rs     the marked parts remembered for each file
   engine.rs     probing (ffprobe), FFmpeg command building, job queue and progress
   gpu.rs        graphics-card detection and hardware-encoder verification
   profiles.rs   the profile library, generated in code
-  settings.rs   JSON settings in %APPDATA%\ReelForge
+  settings.rs   JSON settings in %APPDATA%\ReelForge (or REELFORGE_DATA_DIR)
+  real_media.rs tests with numbered pictures and beeps
   bidi.rs       Kurdish / Arabic / Hebrew text drawn by Windows (GDI), cached as textures
   text.rs       fallback fonts for scripts the built-in font lacks
   selftest.rs   end-to-end conversion test
@@ -271,7 +275,8 @@ src/
 - Windows only. FFmpeg is needed and is not bundled.
 - While you are typing in a text box (output folder, watermark text), Kurdish and Arabic letters appear unjoined; they are shown correctly as soon as you leave the box. Window title bars show such names inside the window instead.
 - Protected (encrypted) DVDs and Blu-rays cannot be read.
-- Lossless cuts start on the keyframe at or before the mark (the Cut view shows where). Smart cut works for H.264 and HEVC only and is marked beta: the re-encoded frames are checked in tests with FFmpeg, not on every player.
+- Lossless cuts start on the keyframe at or before the mark (the Cut view shows where). In videos with B-frames a copied part can end a picture or two from the mark. Smart cut works for H.264 and HEVC only, not for videos with open GOPs (common on discs and in broadcasts), and is marked beta: the re-encoded frames are checked in tests with FFmpeg, not on every player.
+- Joining lossless parts of a video with open GOPs can show a few damaged pictures where the parts meet; ReelForge warns about it. Re-encode, or save one file per part, for a clean result.
 - When a lossless part ends, its sound may stop a few hundredths of a second before its picture.
 - The player plays sound through the Windows sound output; playing backwards (`J`) shows pictures only.
 - The expected size is an estimate. Lossless formats and GIF cannot be estimated.

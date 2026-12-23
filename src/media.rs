@@ -62,9 +62,28 @@ pub struct Stream {
     /// Attachments: the stored file name and its type.
     pub filename: String,
     pub mimetype: String,
+    /// Degrees a player turns the picture (counter-clockwise), as phones store it.
+    pub rotation: i32,
+    /// Width of one pixel divided by its height (1 for nearly every file).
+    pub pixel_aspect: f64,
+    /// Seconds this track begins after the file does.
+    pub starts_at: f64,
+    /// Check sum of the decoder settings stored in the file's header.
+    pub setup: String,
 }
 
 impl Stream {
+    /// The size the picture is shown at: turned as the file says, with square pixels.
+    pub fn shown_size(&self) -> (u32, u32) {
+        let sar = if (0.05..20.0).contains(&self.pixel_aspect) { self.pixel_aspect } else { 1.0 };
+        let (w, h) = ((self.width as f64 * sar).round() as u32, self.height);
+        if self.rotation.rem_euclid(180) == 90 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
     /// "1920×1080 · 25 fps · yuv420p", "48000 Hz · stereo", "font.ttf".
     pub fn details(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -132,7 +151,6 @@ impl Stream {
         };
         n.to_string()
     }
-
 }
 
 fn trim(v: f64) -> String {
@@ -172,8 +190,11 @@ pub struct Details {
     /// Length of the picture from its first to its last frame (0 = not measured);
     /// joining uses it so files follow each other without gaps.
     pub length: f64,
-    /// When the file starts (its earliest stream) and when its picture starts.
+    /// The time stamp the file starts with (recordings and .ts files rarely
+    /// start at 0). Every other time in ReelForge counts from here, as
+    /// FFmpeg's `-ss` does.
     pub start: f64,
+    /// When the picture starts, counted from the start of the file.
     pub video_start: f64,
 }
 
@@ -239,6 +260,7 @@ pub fn parse_details(json: &[u8], size: u64) -> Details {
             lang.clear();
         }
         d.streams.push(Stream {
+            setup: st["extradata_hash"].as_str().unwrap_or("").to_string(),
             index: st["index"].as_u64().unwrap_or(d.streams.len() as u64) as usize,
             kind,
             codec: st["codec_name"].as_str().unwrap_or(if kind == Kind::Attachment { "file" } else { "?" }).to_string(),
@@ -248,7 +270,12 @@ pub fn parse_details(json: &[u8], size: u64) -> Details {
                 // MP4 keeps a track's name as its handler name.
                 let t = tag("title");
                 let h = tag("handler_name");
-                let generic = h.is_empty() || h.ends_with("Handler") || h.starts_with("Core Media") || h.starts_with("Apple") || h.starts_with("Mainconcept") || h.eq_ignore_ascii_case("ISO Media file produced by Google Inc.");
+                let generic = h.is_empty()
+                    || h.ends_with("Handler")
+                    || h.starts_with("Core Media")
+                    || h.starts_with("Apple")
+                    || h.starts_with("Mainconcept")
+                    || h.eq_ignore_ascii_case("ISO Media file produced by Google Inc.");
                 if t.is_empty() && !generic {
                     h
                 } else {
@@ -268,13 +295,24 @@ pub fn parse_details(json: &[u8], size: u64) -> Details {
             bitrate: num(&st["bit_rate"]),
             filename: tag("filename"),
             mimetype: tag("mimetype"),
+            rotation: st["side_data_list"].as_array().and_then(|l| l.iter().find_map(|x| x["rotation"].as_f64())).unwrap_or(0.0).round() as i32,
+            starts_at: st["start_time"].as_str().and_then(|t| t.parse::<f64>().ok()).map(|t| (t - d.start).max(0.0)).unwrap_or(0.0),
+            pixel_aspect: {
+                let r = rate(&st["sample_aspect_ratio"].as_str().unwrap_or("1:1").replace(':', "/"));
+                if r > 0.0 {
+                    r
+                } else {
+                    1.0
+                }
+            },
         });
         if d.duration <= 0.0 {
             d.duration = fnum(&st["duration"]);
         }
     }
     for ch in v["chapters"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-        d.chapters.push(Chapter { start: fnum(&ch["start_time"]), end: fnum(&ch["end_time"]), title: ch["tags"]["title"].as_str().unwrap_or("").to_string() });
+        let at = |k: &str| (fnum(&ch[k]) - d.start).max(0.0);
+        d.chapters.push(Chapter { start: at("start_time"), end: at("end_time"), title: ch["tags"]["title"].as_str().unwrap_or("").to_string() });
     }
     d.ok = d.streams.iter().any(|s| matches!(s.kind, Kind::Video | Kind::Audio | Kind::Subtitle));
     if !d.ok {
@@ -289,7 +327,7 @@ pub fn inspect(path: &Path) -> Details {
     let Some(fp) = ffprobe_path() else {
         return Details { error: "FFprobe not found".into(), size, ..Default::default() };
     };
-    match hidden_command(fp).args(["-v", "error", "-show_format", "-show_streams", "-show_chapters", "-of", "json"]).arg(path).output() {
+    match hidden_command(fp).args(["-v", "error", "-show_format", "-show_streams", "-show_data_hash", "crc32", "-show_chapters", "-of", "json"]).arg(path).output() {
         Ok(out) => parse_details(&out.stdout, size),
         Err(_) => Details { error: "Could not run FFprobe".into(), size, ..Default::default() },
     }
@@ -299,7 +337,7 @@ pub fn inspect(path: &Path) -> Details {
 pub fn inspect_for_join(path: &Path) -> Details {
     let mut d = inspect(path);
     if let Some(v) = d.video().cloned() {
-        let idx = scan_packets(path, Some(v.index));
+        let idx = scan_packets(path, Some(v.index), d.start);
         if let (Some(first), Some(last)) = (idx.frames.first(), idx.frames.last()) {
             let fd = if v.fps > 0.0 { 1.0 / v.fps } else { 0.04 };
             d.length = last - first + fd;
@@ -319,6 +357,13 @@ pub struct PacketIndex {
     pub frames: Vec<f64>,
     /// Start time of every keyframe, sorted.
     pub keyframes: Vec<f64>,
+    /// Where a copy of the picture can stop: every picture before such a time
+    /// can be shown without one after it (B-frames need the picture that
+    /// follows them). Sorted.
+    pub ends: Vec<f64>,
+    /// Pictures shown before a keyframe but stored after it need the pictures
+    /// before that keyframe ("open GOP", common on discs and in broadcasts).
+    pub open_gop: bool,
     /// Bytes of all packets (every stream) that come before each keyframe.
     pub bytes_before_key: Vec<u64>,
     pub total_bytes: u64,
@@ -350,12 +395,30 @@ pub fn parse_packets(csv: &str, video_stream: Option<usize>) -> PacketIndex {
                 idx.frames.push(p);
                 if key {
                     keys_dts.push((p, order_time));
+                } else if keys_dts.last().is_some_and(|k| p < k.0) {
+                    idx.open_gop = true;
                 }
             }
         }
     }
+    // `frames` is still in decoding order here.
+    let mut before = f64::NEG_INFINITY;
+    let mut after = vec![f64::INFINITY; idx.frames.len()];
+    for i in (1..idx.frames.len()).rev() {
+        after[i - 1] = after[i].min(idx.frames[i]);
+    }
+    for (p, a) in idx.frames.iter().zip(&after) {
+        before = before.max(*p);
+        if a.is_finite() && before < *a {
+            idx.ends.push(*a);
+        }
+    }
     idx.frames.sort_by(f64::total_cmp);
     idx.frames.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    // Behind the last picture (sound often goes on a little longer).
+    if let [.., a, b] = idx.frames[..] {
+        idx.ends.push(b + (b - a));
+    }
     keys_dts.sort_by(|a, b| a.0.total_cmp(&b.0));
     keys_dts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6);
     sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -373,12 +436,25 @@ pub fn parse_packets(csv: &str, video_stream: Option<usize>) -> PacketIndex {
     idx
 }
 
-/// Lists every packet of the file (fast: nothing is decoded).
-pub fn scan_packets(path: &Path, video_stream: Option<usize>) -> PacketIndex {
+impl PacketIndex {
+    /// Counts every time from `start` (the file's first time stamp).
+    fn counted_from(mut self, start: f64) -> PacketIndex {
+        if start != 0.0 {
+            for t in self.frames.iter_mut().chain(&mut self.keyframes).chain(&mut self.ends) {
+                *t -= start;
+            }
+        }
+        self
+    }
+}
+
+/// Lists every packet of the file (fast: nothing is decoded). `start` is the
+/// file's [`Details::start`].
+pub fn scan_packets(path: &Path, video_stream: Option<usize>, start: f64) -> PacketIndex {
     let Some(fp) = ffprobe_path() else { return PacketIndex::default() };
     let out = hidden_command(fp).args(["-v", "error", "-show_entries", "packet=stream_index,pts_time,dts_time,size,flags", "-of", "csv=p=0"]).arg(path).output();
     match out {
-        Ok(o) => parse_packets(&String::from_utf8_lossy(&o.stdout), video_stream),
+        Ok(o) => parse_packets(&String::from_utf8_lossy(&o.stdout), video_stream).counted_from(start),
         Err(_) => PacketIndex::default(),
     }
 }
@@ -576,6 +652,12 @@ pub fn extract_format(s: &Stream) -> (&'static str, Option<&'static str>) {
             "opus" => ("opus", None),
             "vorbis" => ("ogg", None),
             "flac" => ("flac", None),
+            // WAV holds little-endian samples only.
+            "pcm_s16be" | "pcm_s8" => ("wav", Some("pcm_s16le")),
+            "pcm_s24be" | "pcm_bluray" | "pcm_dvd" => ("wav", Some("pcm_s24le")),
+            "pcm_s32be" => ("wav", Some("pcm_s32le")),
+            "pcm_f32be" => ("wav", Some("pcm_f32le")),
+            "pcm_f64be" => ("wav", Some("pcm_f64le")),
             c if c.starts_with("pcm_") => ("wav", None),
             _ => ("mka", None),
         },
@@ -589,6 +671,12 @@ pub fn extract_format(s: &Stream) -> (&'static str, Option<&'static str>) {
         },
         Kind::Attachment | Kind::Data => ("bin", None),
     }
+}
+
+/// Whether a file of this type can say that its sound begins later than 0.
+/// (The others are bare sound: what comes first plays first.)
+pub fn keeps_start(ext: &str) -> bool {
+    matches!(ext, "m4a" | "mp4" | "mov" | "mka" | "mkv" | "mks" | "webm" | "ogg" | "opus" | "srt" | "ass" | "vtt" | "sup")
 }
 
 /// MIME type of a file attached to an MKV, from its name.
@@ -689,6 +777,19 @@ pub fn parse_chapters(text: &str, duration: f64) -> Vec<Chapter> {
             }
         }
         flush(&mut cur, &mut out);
+    } else if text.contains("<ChapterAtom") {
+        // Matroska chapters as XML, the way MKV tools save them.
+        let field = |atom: &str, tag: &str| -> Option<String> {
+            let from = atom.find(&format!("<{}>", tag))? + tag.len() + 2;
+            let len = atom[from..].find("</")?;
+            Some(atom[from..from + len].trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
+        };
+        for atom in text.split("<ChapterAtom").skip(1) {
+            if let Some(start) = field(atom, "ChapterTimeStart").and_then(|t| crate::engine::parse_clock(&t)) {
+                let end = field(atom, "ChapterTimeEnd").and_then(|t| crate::engine::parse_clock(&t)).unwrap_or(0.0);
+                out.push(Chapter { start, end, title: field(atom, "ChapterString").unwrap_or_default() });
+            }
+        }
     } else {
         let mut ogm: Vec<(String, f64)> = Vec::new();
         let mut names: std::collections::HashMap<String, String> = Default::default();
@@ -852,5 +953,21 @@ mod tests {
         let ogm = "CHAPTER01=00:00:00.000\nCHAPTER01NAME=One\nCHAPTER02=00:00:05.000\nCHAPTER02NAME=Two\n";
         let c = parse_chapters(ogm, 9.0);
         assert_eq!(c.iter().map(|c| (c.start, c.title.as_str())).collect::<Vec<_>>(), vec![(0.0, "One"), (5.0, "Two")]);
+    }
+}
+
+#[cfg(test)]
+mod chapter_tests {
+    use super::*;
+
+    #[test]
+    fn chapters_from_mkv_tools_are_read() {
+        let xml = "<?xml version=\"1.0\"?><Chapters><EditionEntry><ChapterAtom><ChapterUID>1</ChapterUID><ChapterTimeStart>00:00:00.000000000</ChapterTimeStart>\
+            <ChapterDisplay><ChapterString>Tom &amp; \u{6af}\u{6c6}</ChapterString></ChapterDisplay></ChapterAtom>\
+            <ChapterAtom><ChapterTimeStart>00:01:30.500000000</ChapterTimeStart><ChapterTimeEnd>00:02:00.000000000</ChapterTimeEnd></ChapterAtom></EditionEntry></Chapters>";
+        let c = parse_chapters(xml, 120.0);
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].start, c[0].end, c[0].title.as_str()), (0.0, 90.5, "Tom & \u{6af}\u{6c6}"));
+        assert_eq!((c[1].start, c[1].end), (90.5, 120.0));
     }
 }

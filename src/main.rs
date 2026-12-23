@@ -7,10 +7,13 @@ mod demo;
 mod engine;
 mod gpu;
 mod media;
+mod memory;
 mod mux;
 mod ops;
 mod player;
 mod profiles;
+#[cfg(test)]
+mod real_media;
 mod selftest;
 mod settings;
 mod text;

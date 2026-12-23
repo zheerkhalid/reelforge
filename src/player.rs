@@ -26,12 +26,72 @@ fn rgba(w: u32, h: u32, bytes: &[u8]) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([w as usize, h as usize], bytes)
 }
 
+/// Sound counted from `start` on (a time stamp of the file), at `rate` samples a second.
+fn sound_from(start: f64, rate: u32) -> String {
+    format!("asetpts=PTS-({:.4}/TB),aresample={}:async=1:first_pts=0", start, rate)
+}
+
+/// How to open a file so that what is read begins exactly at a moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Opening {
+    /// The `-ss` for the input, in file time.
+    from: f64,
+    /// The moment wanted, in file time.
+    t: f64,
+    /// The file's first time stamp, for files whose times are read as they are.
+    file_start: f64,
+    /// FFmpeg can go straight to `t`.
+    indexed: bool,
+}
+
+impl Opening {
+    /// MKV and MP4 have an index, so FFmpeg can go to `t` itself. In other
+    /// files (.ts, .mpg, .flv…) it may land on the keyframe after `t` and leave
+    /// out everything before that, so reading starts ahead of the keyframe
+    /// before `t` and the rest is trimmed.
+    pub fn at(format: &str, file_start: f64, keys: &[f64], t: f64) -> Opening {
+        let t = t.max(0.0);
+        let indexed = format.is_empty() || format.contains("matroska") || format.contains("mp4") || keys.is_empty();
+        let from = if indexed { t } else { (crate::media::key_at_or_before(keys, t).unwrap_or(0.0) - 1.0).max(0.0) };
+        Opening { from, t, file_start, indexed }
+    }
+
+    /// The options before `-i`; `early` seconds are added at the front.
+    fn input(&self, early: f64) -> Vec<String> {
+        let ss = ["-ss".to_string(), format!("{:.4}", (self.from - early).max(0.0))];
+        if self.indexed {
+            ss.to_vec()
+        } else {
+            std::iter::once("-copyts".to_string()).chain(ss).collect()
+        }
+    }
+
+    /// Start of the filter chain for the picture.
+    fn video_filter(&self, early: f64) -> String {
+        if self.indexed {
+            String::new()
+        } else {
+            format!("trim=start={:.4},", self.file_start + self.t - early)
+        }
+    }
+
+    /// Start of the filter chain for the sound. Sound that begins later than
+    /// the picture, or has gaps, is filled with silence so both stay together.
+    fn audio_filter(&self, rate: u32) -> String {
+        if self.indexed {
+            return format!("aresample={}:async=1:first_pts=0", rate);
+        }
+        let abs = self.file_start + self.t;
+        format!("atrim=start={:.4},{}", abs, sound_from(abs, rate))
+    }
+}
+
 // ---------------------------------------------------------------- still frames
 
 #[derive(Clone)]
 struct FrameReq {
     path: PathBuf,
-    t: f64,
+    at: Opening,
     w: u32,
     h: u32,
     gen: u64,
@@ -62,8 +122,8 @@ impl FrameWorker {
                 g.take().unwrap()
             };
             b2.store(true, Ordering::SeqCst);
-            if let Some(img) = exact_frame(&job.path, job.t, job.w, job.h) {
-                *res2.lock().unwrap() = Some((job.gen, job.t, img));
+            if let Some(img) = exact_frame(&job.path, job.at, job.w, job.h) {
+                *res2.lock().unwrap() = Some((job.gen, job.at.t, img));
             }
             b2.store(false, Ordering::SeqCst);
             wake();
@@ -71,11 +131,11 @@ impl FrameWorker {
         FrameWorker { req, result, gen: AtomicU64::new(0), busy }
     }
 
-    /// Asks for the frame shown at `t`. Returns the request number.
-    pub fn request(&self, path: &Path, t: f64, w: u32, h: u32) -> u64 {
+    /// Asks for the frame shown at a moment. Returns the request number.
+    pub fn request(&self, path: &Path, at: Opening, w: u32, h: u32) -> u64 {
         let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (m, cv) = &*self.req;
-        *m.lock().unwrap() = Some(FrameReq { path: path.to_path_buf(), t, w, h, gen });
+        *m.lock().unwrap() = Some(FrameReq { path: path.to_path_buf(), at, w, h, gen });
         cv.notify_one();
         gen
     }
@@ -85,16 +145,19 @@ impl FrameWorker {
     }
 }
 
-/// The exact frame on screen at `t` (FFmpeg decodes from the keyframe before
+/// Half a millisecond early, so the picture that starts exactly at a moment is kept.
+const EARLY: f64 = 0.0005;
+
+/// The exact frame on screen at a moment (FFmpeg decodes from the keyframe before
 /// it and drops pictures that start earlier).
-pub fn exact_frame(path: &Path, t: f64, w: u32, h: u32) -> Option<ColorImage> {
+pub fn exact_frame(path: &Path, at: Opening, w: u32, h: u32) -> Option<ColorImage> {
     let ff = ffmpeg_path()?;
-    // Half a millisecond early, so the picture that starts exactly at `t` is kept.
-    let ss = (t - 0.0005).max(0.0);
     let out = hidden_command(ff)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-ss", &format!("{:.4}", ss), "-i"])
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .args(at.input(EARLY))
+        .arg("-i")
         .arg(path)
-        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", &format!("scale={}:{}:flags=bilinear,format=rgba", w, h), "-f", "rawvideo", "-"])
+        .args(["-map", "0:v:0", "-frames:v", "1", "-vf", &format!("{}scale={}:{}:flags=bilinear,format=rgba", at.video_filter(EARLY), w, h), "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -124,12 +187,13 @@ pub struct Playback {
 }
 
 impl Playback {
-    /// Plays from `start`. `frames` are the start times of every picture of
+    /// Plays from a moment on. `frames` are the start times of every picture of
     /// the file (so the n-th decoded picture's time is known). `audio_track`
     /// is the position among the audio tracks.
     #[allow(clippy::too_many_arguments)]
-    pub fn start(path: &Path, start: f64, speed: f64, frames: &[f64], has_video: bool, w: u32, h: u32, audio_track: Option<usize>, wake: impl Fn() + Send + Clone + 'static) -> Option<Playback> {
+    pub fn start(path: &Path, at: Opening, speed: f64, frames: &[f64], has_video: bool, w: u32, h: u32, audio_track: Option<usize>, wake: impl Fn() + Send + Clone + 'static) -> Option<Playback> {
         let ff = ffmpeg_path()?;
+        let start = at.t;
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
         let (tx, rx) = sync_channel::<(f64, ColorImage)>(6);
@@ -139,9 +203,11 @@ impl Playback {
             let first = frames.partition_point(|f| *f < start - 0.0005);
             let times: Vec<f64> = frames[first.min(frames.len())..].to_vec();
             let child = hidden_command(&ff)
-                .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-ss", &format!("{:.4}", (start - 0.0005).max(0.0)), "-i"])
+                .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+                .args(at.input(EARLY))
+                .arg("-i")
                 .arg(path)
-                .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-vf", &format!("scale={}:{}:flags=bilinear,format=rgba", w, h), "-f", "rawvideo", "-"])
+                .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-vf", &format!("{}scale={}:{}:flags=bilinear,format=rgba", at.video_filter(EARLY), w, h), "-f", "rawvideo", "-"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -172,7 +238,7 @@ impl Playback {
             });
             video = Some(slot);
         }
-        let audio = audio_track.and_then(|a| audio::AudioOut::start(&ff, path, start, speed, a));
+        let audio = audio_track.and_then(|a| audio::AudioOut::start(&ff, path, at, speed, a));
         drop(tx);
         Some(Playback { start, speed, started: std::cell::Cell::new(None), created: Instant::now(), frames: rx, video, audio, stop, pending: None, ended })
     }
@@ -255,29 +321,50 @@ pub mod audio {
         stop: Arc<AtomicBool>,
         /// Samples played so far (per channel); u64::MAX until it starts.
         played: Arc<AtomicU64>,
+        /// When the sound ran out (it may be shorter than the picture).
+        over: Arc<Mutex<Option<Instant>>>,
         child: Arc<Mutex<Option<Child>>>,
     }
 
+    /// Seconds played: what the sound device says, and once the sound has run
+    /// out the time since then on top, so the picture goes on without it.
+    pub(super) fn clock_secs(played: u64, over_for: Option<f64>) -> Option<f64> {
+        match (played, over_for) {
+            (u64::MAX, None) => None,
+            // Nothing was played at all: the clock starts when that was known.
+            (u64::MAX, Some(s)) => Some(s),
+            (n, s) => Some(n as f64 / RATE as f64 + s.unwrap_or(0.0)),
+        }
+    }
+
+    /// The sound from a moment on, at `speed`.
+    pub(super) fn sound_filter(at: &Opening, speed: f64) -> String {
+        let mut af = at.audio_filter(RATE);
+        let mut s = speed;
+        while s > 2.0 + 1e-9 {
+            af.push_str(",atempo=2.0");
+            s /= 2.0;
+        }
+        while s < 0.5 - 1e-9 {
+            af.push_str(",atempo=0.5");
+            s /= 0.5;
+        }
+        if (s - 1.0).abs() > 1e-6 {
+            af.push_str(&format!(",atempo={:.4}", s));
+        }
+        af
+    }
+
     impl AudioOut {
-        pub fn start(ff: &Path, path: &Path, start: f64, speed: f64, track: usize) -> Option<AudioOut> {
+        pub fn start(ff: &Path, path: &Path, at: Opening, speed: f64, track: usize) -> Option<AudioOut> {
             if !cfg!(windows) {
                 return None;
             }
-            let mut af = format!("aresample={}", RATE);
-            let mut s = speed;
-            while s > 2.0 + 1e-9 {
-                af.push_str(",atempo=2.0");
-                s /= 2.0;
-            }
-            while s < 0.5 - 1e-9 {
-                af.push_str(",atempo=0.5");
-                s /= 0.5;
-            }
-            if (s - 1.0).abs() > 1e-6 {
-                af.push_str(&format!(",atempo={:.4}", s));
-            }
+            let af = sound_filter(&at, speed);
             let mut child = hidden_command(ff)
-                .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-ss", &format!("{:.4}", start.max(0.0)), "-i"])
+                .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+                .args(at.input(0.0))
+                .arg("-i")
                 .arg(path)
                 .args(["-map", &format!("0:a:{}", track), "-vn", "-af", &af, "-ac", "2", "-f", "s16le", "-acodec", "pcm_s16le", "-"])
                 .stdin(Stdio::null())
@@ -288,23 +375,22 @@ pub mod audio {
             let out = child.stdout.take()?;
             let stop = Arc::new(AtomicBool::new(false));
             let played = Arc::new(AtomicU64::new(u64::MAX));
-            let (s2, p2) = (stop.clone(), played.clone());
+            let over = Arc::new(Mutex::new(None));
+            let (s2, p2, o2) = (stop.clone(), played.clone(), over.clone());
             std::thread::spawn(move || {
                 #[cfg(windows)]
                 wave::play(out, s2, p2);
+                *o2.lock().unwrap() = Some(Instant::now());
                 #[cfg(not(windows))]
                 {
                     let _ = (out, s2, p2);
                 }
             });
-            Some(AudioOut { stop, played, child: Arc::new(Mutex::new(Some(child))) })
+            Some(AudioOut { stop, played, over, child: Arc::new(Mutex::new(Some(child))) })
         }
 
         pub fn played_secs(&self) -> Option<f64> {
-            match self.played.load(Ordering::SeqCst) {
-                u64::MAX => None,
-                n => Some(n as f64 / RATE as f64),
-            }
+            clock_secs(self.played.load(Ordering::SeqCst), self.over.lock().unwrap().map(|t| t.elapsed().as_secs_f64()))
         }
 
         pub fn stop(self) {
@@ -424,16 +510,16 @@ pub fn thumbnails(path: &Path, duration: f64, count: u32, h: u32, aspect: f32) -
 }
 
 /// Loudness of the sound in `buckets` equal slices (0–1, peak per slice).
-pub fn waveform(path: &Path, track: usize, duration: f64, buckets: usize) -> Option<Vec<f32>> {
+pub fn waveform(path: &Path, track: usize, file_start: f64, duration: f64, buckets: usize) -> Option<Vec<f32>> {
     let ff = ffmpeg_path()?;
     if duration <= 0.0 || buckets == 0 {
         return None;
     }
     let rate = 4000u32;
     let mut child = hidden_command(ff)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"])
         .arg(path)
-        .args(["-map", &format!("0:a:{}", track), "-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "s16le", "-acodec", "pcm_s16le", "-"])
+        .args(["-map", &format!("0:a:{}", track), "-vn", "-af", &sound_from(file_start, rate), "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -496,24 +582,28 @@ mod tests {
         let Some(src) = sample(&test_dir("player"), "sample.mkv") else { return };
         // testsrc2 shows a different picture on every frame: two neighbours differ,
         // and asking twice for one moment gives the same picture.
-        let a = exact_frame(&src, 2.40, 160, 120).unwrap();
-        let b = exact_frame(&src, 2.44, 160, 120).unwrap();
-        let a2 = exact_frame(&src, 2.40, 160, 120).unwrap();
+        let a = exact_frame(&src, Opening::at("", 0.0, &[], 2.40), 160, 120).unwrap();
+        let b = exact_frame(&src, Opening::at("", 0.0, &[], 2.44), 160, 120).unwrap();
+        let a2 = exact_frame(&src, Opening::at("", 0.0, &[], 2.40), 160, 120).unwrap();
         assert_eq!(a.size, [160, 120]);
         assert_ne!(a.pixels, b.pixels);
         assert_eq!(a.pixels, a2.pixels);
         let (strip, w) = thumbnails(&src, 10.0, 5, 40, 4.0 / 3.0).unwrap();
         assert_eq!(strip.size, [w as usize * 5, 40]);
-        let wf = waveform(&src, 0, 10.0, 100).unwrap();
+        let wf = waveform(&src, 0, 0.0, 10.0, 100).unwrap();
         assert_eq!(wf.len(), 100);
         assert!(wf.iter().all(|v| *v > 0.05), "a steady tone fills every slice");
         // Playback hands out pictures in time order (no sound in tests).
-        let idx = crate::media::scan_packets(&src, Some(0));
-        let mut pb = Playback::start(&src, 1.0, 4.0, &idx.frames, true, 160, 120, None, || {}).unwrap();
+        let idx = crate::media::scan_packets(&src, Some(0), 0.0);
+        let mut pb = Playback::start(&src, Opening::at("", 0.0, &[], 1.0), 4.0, &idx.frames, true, 160, 120, None, || {}).unwrap();
         let mut seen = Vec::new();
-        let t0 = Instant::now();
-        while t0.elapsed().as_secs_f64() < 1.0 {
+        // One second of playing, counted from the first picture: on a busy PC
+        // FFmpeg itself may need longer than that to start.
+        let asked = Instant::now();
+        let mut playing: Option<Instant> = None;
+        while asked.elapsed().as_secs() < 30 && playing.map(|p| p.elapsed().as_secs_f64() < 1.0).unwrap_or(true) {
             if let Some((t, img)) = pb.due_frame() {
+                playing.get_or_insert_with(Instant::now);
                 assert_eq!(img.size, [160, 120]);
                 seen.push(t);
             }

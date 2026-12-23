@@ -193,6 +193,12 @@ pub fn probe(path: &Path) -> MediaInfo {
                     if info.fps <= 0.0 || info.fps > 1000.0 {
                         info.fps = parse_rate(st["r_frame_rate"].as_str().unwrap_or("0/1"));
                     }
+                    // Phones store the picture lying down with a note to turn it;
+                    // FFmpeg turns it before any filter, so this is its real size.
+                    let turn = st["side_data_list"].as_array().and_then(|l| l.iter().find_map(|x| x["rotation"].as_f64())).unwrap_or(0.0);
+                    if (turn.round() as i64).rem_euclid(180) == 90 {
+                        std::mem::swap(&mut info.width, &mut info.height);
+                    }
                     if info.duration <= 0.0 {
                         info.duration = st["duration"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
                     }
@@ -312,7 +318,7 @@ impl Edits {
         if self.watermark.trim().is_empty() {
             return None;
         }
-        let text = self.watermark.replace('\\', "\\\\\\\\").replace(':', "\\:").replace('\'', "\u{2019}").replace('%', "\\%");
+        let text = self.watermark.replace('\\', "\\\\").replace(':', "\\:").replace('\'', "'\\\\\\''");
         let (x, y) = match self.watermark_pos {
             0 => ("24", "24"),
             1 => ("w-tw-24", "24"),
@@ -321,7 +327,7 @@ impl Edits {
             _ => ("w-tw-24", "h-th-24"),
         };
         let font = if cfg!(windows) { ":fontfile='C\\:/Windows/Fonts/arial.ttf'" } else { "" };
-        Some(format!("drawtext=text='{}'{}:fontsize={}:fontcolor=white@0.85:shadowcolor=black@0.6:shadowx=2:shadowy=2:x={}:y={}", text, font, self.watermark_size, x, y))
+        Some(format!("drawtext=expansion=none:text='{}'{}:fontsize={}:fontcolor=white@0.85:shadowcolor=black@0.6:shadowx=2:shadowy=2:x={}:y={}", text, font, self.watermark_size, x, y))
     }
 }
 
@@ -347,6 +353,21 @@ pub struct JobInput {
     pub sub_size: u32,
 }
 
+impl JobInput {
+    /// Seconds to read before the trimmed start. In .ts, .mpg and similar files
+    /// FFmpeg may land on the keyframe after the asked time and lose what lies
+    /// between; reading earlier and cutting afterwards is exact.
+    fn run_up(&self, p: &Profile) -> f64 {
+        let ext = self.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let loose = matches!(ext.as_str(), "ts" | "m2ts" | "mts" | "m2t" | "tp" | "trp" | "mpg" | "mpeg" | "vob" | "m2v" | "flv");
+        if loose && p.vcodec != VCodec::Copy && p.acodec != ACodec::Copy {
+            self.edits.trim_start.clamp(0.0, 12.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct JobSpec {
     pub inputs: Vec<JobInput>,
@@ -365,9 +386,10 @@ impl JobSpec {
 }
 
 fn filter_path(p: &Path) -> String {
-    // Escape a path for use inside a filtergraph option value.
+    // Escape a path for use inside a quoted filtergraph option value. A quote
+    // cannot stand inside quotes: close them, write it escaped twice, reopen.
     let s = p.to_string_lossy().replace('\\', "/");
-    s.replace(':', "\\:").replace('\'', "\\'").replace('[', "\\[").replace(']', "\\]").replace(',', "\\,")
+    s.replace(':', "\\:").replace('\'', "'\\\\\\''").replace('[', "\\[").replace(']', "\\]").replace(',', "\\,")
 }
 
 /// Estimated video bitrate when a codec needs one (kbps).
@@ -545,9 +567,19 @@ pub fn picture_sub_overlay(i: usize) -> String {
     format!("[0:v:0][0:s:{}]overlay=x=(W-w)/2:y=H-h:eof_action=pass:format=auto", i)
 }
 
+/// Drops the seconds read before the start; `kind` is "" for the picture, "a" for sound.
+fn cut_run_up(run_up: f64, kind: &str) -> Vec<String> {
+    if run_up > 0.0 {
+        vec![format!("{kind}trim=start={run_up:.3}"), format!("{kind}setpts=PTS-{run_up:.3}/TB")]
+    } else {
+        vec![]
+    }
+}
+
 /// Full video filter chain for one input.
 fn video_chain(inp: &JobInput, p: &Profile, for_merge: bool) -> Vec<String> {
-    let mut f = inp.edits.picture_filters();
+    let mut f = cut_run_up(inp.run_up(p), "");
+    f.extend(inp.edits.picture_filters());
     f.extend(text_subtitle_filters(&inp.path, &inp.subtitle, &inp.info.subs, inp.edits.trim_start, inp.sub_size));
     if let Some(s) = stereo_filter(p.stereo) {
         f.push(s.into());
@@ -813,11 +845,12 @@ pub fn build_args(spec: &JobSpec, use_gpu: bool, concat_list: Option<&Path>) -> 
                 a.extend([s("-hwaccel"), s(v.hwaccel())]);
             }
         }
-        if inp.edits.trim_start > 0.0 {
-            a.extend([s("-ss"), format!("{:.3}", inp.edits.trim_start)]);
+        let run_up = inp.run_up(p);
+        if inp.edits.trim_start - run_up > 0.0 {
+            a.extend([s("-ss"), format!("{:.3}", inp.edits.trim_start - run_up)]);
         }
         if inp.edits.trim_end > 0.0 && inp.edits.trim_end > inp.edits.trim_start {
-            a.extend([s("-t"), format!("{:.3}", inp.edits.trim_end - inp.edits.trim_start)]);
+            a.extend([s("-t"), format!("{:.3}", inp.edits.trim_end - inp.edits.trim_start + run_up)]);
         }
         if inp.forced_only && is_picture_sub(inp).is_some() {
             // Only the subtitles a disc marks as "forced" (foreign-language lines).
@@ -856,7 +889,8 @@ pub fn build_args(spec: &JobSpec, use_gpu: bool, concat_list: Option<&Path>) -> 
         let mut concat_in = String::new();
         for (i, inp) in spec.inputs.iter().enumerate() {
             if video_out {
-                let mut chain = inp.edits.picture_filters();
+                let mut chain = cut_run_up(inp.run_up(p), "");
+                chain.extend(inp.edits.picture_filters());
                 chain.extend(text_subtitle_filters(&inp.path, &inp.subtitle, &inp.info.subs, inp.edits.trim_start, inp.sub_size));
                 if let Some(w) = inp.edits.watermark_filter() {
                     chain.push(w);
@@ -872,7 +906,8 @@ pub fn build_args(spec: &JobSpec, use_gpu: bool, concat_list: Option<&Path>) -> 
                 concat_in.push_str(&format!("[v{}]", i));
             }
             if audio_out {
-                let mut af = audio_filters(&inp.edits);
+                let mut af = cut_run_up(inp.run_up(p), "a");
+                af.extend(audio_filters(&inp.edits));
                 af.push("aresample=48000".into());
                 af.push("aformat=channel_layouts=stereo".into());
                 if !inp.info.audio.is_empty() {
@@ -924,7 +959,13 @@ pub fn build_args(spec: &JobSpec, use_gpu: bool, concat_list: Option<&Path>) -> 
         if p.is_remux() {
             // Copy every stream the new container can hold.
             if p.ext == "mkv" {
-                a.extend([s("-map"), s("0"), s("-c"), s("copy")]);
+                // Data tracks (time codes of cameras) do not fit in; MP4 text becomes SRT.
+                a.extend([s("-map"), s("0"), s("-map"), s("-0:d?"), s("-c"), s("copy")]);
+                for (i, t) in first.info.subs.iter().enumerate() {
+                    if t.codec == "mov_text" {
+                        a.extend([format!("-c:s:{}", i), s("srt")]);
+                    }
+                }
             } else {
                 a.extend([s("-map"), s("0:v?"), s("-map"), s("0:a?"), s("-c"), s("copy"), s("-sn")]);
             }
@@ -965,7 +1006,8 @@ pub fn build_args(spec: &JobSpec, use_gpu: bool, concat_list: Option<&Path>) -> 
             }
             if audio_out {
                 if p.acodec != ACodec::Copy {
-                    let af = audio_filters(&first.edits);
+                    let mut af = cut_run_up(first.run_up(p), "a");
+                    af.extend(audio_filters(&first.edits));
                     if !af.is_empty() {
                         a.extend([s("-af"), af.join(",")]);
                     }
@@ -1002,7 +1044,9 @@ pub fn build_args(spec: &JobSpec, use_gpu: bool, concat_list: Option<&Path>) -> 
     }
     a.extend([s("-progress"), s("pipe:1"), s("-nostats")]);
     if spec.split_minutes > 0.0 {
-        a.push(split_pattern(&spec.output).to_string_lossy().to_string());
+        // FFmpeg numbers the parts itself (`%02d`): any other `%` is doubled.
+        let plain = PathBuf::from(spec.output.to_string_lossy().replace('%', "%%"));
+        a.push(split_pattern(&plain).to_string_lossy().to_string());
     } else {
         a.push(spec.output.to_string_lossy().to_string());
     }
@@ -1013,6 +1057,17 @@ pub fn split_pattern(out: &Path) -> PathBuf {
     let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let ext = out.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     out.with_file_name(format!("{}_part%02d.{}", stem, ext))
+}
+
+/// The first file a split conversion writes.
+pub fn first_part(out: &Path) -> PathBuf {
+    let p = split_pattern(out);
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // The pattern is the last `%02d`; the name itself may hold a `%` too.
+    match name.rfind("%02d") {
+        Some(i) => p.with_file_name(format!("{}00{}", &name[..i], &name[i + 4..])),
+        None => p,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1057,7 +1112,20 @@ fn run_once(spec: &JobSpec, use_gpu: bool, state: &Arc<Mutex<JobState>>, child_s
     if spec.inputs.len() > 1 && spec.profile.vcodec == VCodec::Copy {
         static LIST_NO: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!("reelforge_concat_{}_{}.txt", std::process::id(), LIST_NO.fetch_add(1, Ordering::SeqCst)));
-        let body: String = spec.inputs.iter().map(|i| format!("file '{}'\n", i.path.to_string_lossy().replace('\'', "'\\''"))).collect();
+        let body: String = spec
+            .inputs
+            .iter()
+            .map(|i| {
+                let mut l = format!("file '{}'\n", i.path.to_string_lossy().replace('\'', "'\\''"));
+                if i.edits.trim_start > 0.0 {
+                    l.push_str(&format!("inpoint {:.3}\n", i.edits.trim_start));
+                }
+                if i.edits.trim_end > i.edits.trim_start {
+                    l.push_str(&format!("outpoint {:.3}\n", i.edits.trim_end));
+                }
+                l
+            })
+            .collect();
         if std::fs::write(&path, body).is_ok() {
             list_file = Some(path);
         }
@@ -1091,6 +1159,12 @@ fn run_once(spec: &JobSpec, use_gpu: bool, state: &Arc<Mutex<JobState>>, child_s
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     *child_slot.lock().unwrap() = Some(child);
+    if cancel.load(Ordering::SeqCst) {
+        // Stopped while FFmpeg was starting: `cancel` had nothing to stop yet.
+        if let Some(c) = child_slot.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+    }
 
     let st2 = state.clone();
     let err_thread = std::thread::spawn(move || {
@@ -1166,11 +1240,24 @@ pub fn start_job(spec: JobSpec, ctx: eframe::egui::Context) -> JobHandle {
     let (st, ch, ca) = (state.clone(), child.clone(), cancel.clone());
     std::thread::spawn(move || {
         let t0 = Instant::now();
-        // A file that was already there belongs to the user: never delete it.
-        let existed_before = spec.output.exists();
+        // FFmpeg writes into a hidden folder next to the target, and only a
+        // finished file is moved to its name: a stopped or failed conversion
+        // leaves nothing behind and never harms a file that was there before.
+        let target = spec.output.clone();
+        let work = target.with_file_name(crate::ops::work_name());
+        let made = std::fs::create_dir_all(&work);
+        crate::ops::hide_folder(&work);
+        let mut inner = spec.clone();
+        inner.output = work.join(target.file_name().unwrap_or_default());
         let gpu_wanted = spec.hw_encoder.is_some() || spec.hw_decode.is_some();
-        let mut ok = run_once(&spec, gpu_wanted, &st, &ch, &ca, &ctx);
-        if !ok && gpu_wanted && !ca.load(Ordering::SeqCst) {
+        let mut ok = match made {
+            Ok(()) => run_once(&inner, gpu_wanted, &st, &ch, &ca, &ctx),
+            Err(e) => {
+                st.lock().unwrap().error = format!("Cannot write to {}: {}", target.parent().unwrap_or(&target).display(), e);
+                false
+            }
+        };
+        if !ok && gpu_wanted && work.is_dir() && !ca.load(Ordering::SeqCst) {
             // Graphics card refused this file: do it on the processor instead.
             {
                 let mut s = st.lock().unwrap();
@@ -1179,23 +1266,27 @@ pub fn start_job(spec: JobSpec, ctx: eframe::egui::Context) -> JobHandle {
                 s.progress = 0.0;
                 s.error.clear();
             }
-            ok = run_once(&spec, false, &st, &ch, &ca, &ctx);
+            ok = run_once(&inner, false, &st, &ch, &ca, &ctx);
         }
+        let mut bytes = 0;
+        if ok {
+            match move_results(&work, &target) {
+                Ok(b) => bytes = b,
+                Err(e) => {
+                    ok = false;
+                    st.lock().unwrap().error = e;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&work);
         let mut s = st.lock().unwrap();
         s.finished = true;
         s.ok = ok;
-        s.cancelled = ca.load(Ordering::SeqCst);
+        s.cancelled = !ok && ca.load(Ordering::SeqCst);
         s.elapsed = t0.elapsed().as_secs_f64();
         if ok {
             s.progress = 1.0;
-            if spec.split_minutes <= 0.0 {
-                if let Ok(m) = std::fs::metadata(&spec.output) {
-                    s.out_bytes = m.len();
-                }
-            }
-        } else if should_remove_partial(existed_before, spec.split_minutes) {
-            // A stopped or failed conversion leaves a broken, half-written file.
-            let _ = std::fs::remove_file(&spec.output);
+            s.out_bytes = bytes;
         }
         drop(s);
         ctx.request_repaint();
@@ -1203,10 +1294,21 @@ pub fn start_job(spec: JobSpec, ctx: eframe::egui::Context) -> JobHandle {
     JobHandle { state, child, cancel }
 }
 
-/// Whether the half-written output of a failed or cancelled job is deleted:
-/// only a file this job created itself, and not the parts of a split.
-pub fn should_remove_partial(existed_before: bool, split_minutes: f64) -> bool {
-    !existed_before && split_minutes <= 0.0
+/// Moves everything a job made next to `target` (one file, or the parts of a
+/// split) and returns its size.
+fn move_results(work: &Path, target: &Path) -> Result<u64, String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(work).map_err(|e| e.to_string())?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+    files.sort();
+    if files.is_empty() {
+        return Err("FFmpeg made no file".into());
+    }
+    let mut bytes = 0;
+    for f in files {
+        let to = target.with_file_name(f.file_name().unwrap_or_default());
+        bytes += std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+        crate::ops::put_in_place(&f, &to).map_err(|e| format!("Cannot write {}: {}", to.display(), e))?;
+    }
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------- probing queue
@@ -1611,13 +1713,6 @@ mod tests {
     }
 
     #[test]
-    fn only_files_the_job_created_are_cleaned_up() {
-        assert!(should_remove_partial(false, 0.0));
-        assert!(!should_remove_partial(true, 0.0), "a file that was there before must be kept");
-        assert!(!should_remove_partial(false, 10.0), "split parts are left alone");
-    }
-
-    #[test]
     fn plain_conversion_command() {
         let s = spec("MP4 – H.264", vec![input("C:/in/clip.mov")], "C:/out/clip.mp4");
         let a = build_args(&s, false, None);
@@ -1730,8 +1825,7 @@ mod tests {
     fn watermark_text_cannot_break_the_filter() {
         let e = Edits { watermark: "50% off: it's \\ here".into(), ..Default::default() };
         let f = e.watermark_filter().unwrap();
-        assert!(f.contains("50\\% off\\: it\u{2019}s"), "{f}");
-        assert_eq!(f.matches('\'').count() % 2, 0, "quotes must stay balanced: {f}");
+        assert!(f.contains(r"text='50% off\: it'\\\''s \\ here'"), "{f}");
         assert!(Edits { watermark: "   ".into(), ..Default::default() }.watermark_filter().is_none());
         // Kurdish text passes through untouched.
         let ku = Edits { watermark: "ڕێگای ئاشتی".into(), ..Default::default() }.watermark_filter().unwrap();
@@ -1740,7 +1834,7 @@ mod tests {
 
     #[test]
     fn paths_inside_filters_are_escaped() {
-        assert_eq!(filter_path(Path::new("C:\\Videos\\a,b [x]\\it's.srt")), "C\\:/Videos/a\\,b \\[x\\]/it\\'s.srt");
+        assert_eq!(filter_path(Path::new("C:\\Videos\\a,b [x]\\it's.srt")), r"C\:/Videos/a\,b \[x\]/it'\\\''s.srt");
         let subs = [Track { codec: "subrip".into(), text_based: true, ..Default::default() }];
         let f = text_subtitle_filters(Path::new("D:\\v.mkv"), &SubChoice::Burn(0), &subs, 0.0, 24);
         assert_eq!(f, vec!["subtitles=filename='D\\:/v.mkv':si=0:force_style='Fontsize=24'".to_string()]);
@@ -1836,14 +1930,25 @@ mod tests {
         let out = dir.join("stopped.mkv");
         let job = start_job(job_for(&src, &out), ctx.clone());
         let t0 = Instant::now();
-        while !out.exists() && !job.state.lock().unwrap().finished && t0.elapsed().as_secs() < 60 {
+        while job.state.lock().unwrap().progress <= 0.0 && !job.state.lock().unwrap().finished && t0.elapsed().as_secs() < 60 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(out.exists(), "the conversion should have started writing");
+        assert!(!job.state.lock().unwrap().finished, "the conversion should still be running");
         job.cancel();
         let st = wait(&job);
         assert!(st.cancelled && !st.ok);
-        assert!(!out.exists(), "the half-written file should be gone");
+        assert!(!out.exists(), "a half-written file must not get the final name");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the source is left");
+
+        // The same while an older result has that name: it must survive.
+        std::fs::write(&out, b"my older result").unwrap();
+        let job = start_job(job_for(&src, &out), ctx.clone());
+        while job.state.lock().unwrap().progress <= 0.0 && !job.state.lock().unwrap().finished && t0.elapsed().as_secs() < 120 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        job.cancel();
+        assert!(wait(&job).cancelled);
+        assert_eq!(std::fs::read(&out).unwrap(), b"my older result");
 
         // 2. Failed (the source is missing): a file that was already there is kept.
         let keep = dir.join("mine.mkv");
@@ -1858,6 +1963,96 @@ mod tests {
         assert!(!st.ok);
         assert!(!none.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Odd names, odd watermark texts and odd tracks, through the real FFmpeg.
+    #[test]
+    fn conversions_survive_awkward_names_and_tracks() {
+        let Some(ff) = ffmpeg_path() else { return };
+        let dir = crate::cut::test_dir("convert").join("it's 100%, [a]; b=c");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srt = dir.join("it's, [the] sub's.srt");
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:09,000\nHello\n").unwrap();
+        let src = dir.join("it's [one].mp4");
+        let ok = hidden_command(&ff)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x240:r=25:d=6", "-f", "lavfi", "-i", "sine=d=6", "-i"])
+            .arg(&srt)
+            .args(["-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "mov_text", "-timecode", "01:00:00:00"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let info = probe(&src);
+        assert_eq!(info.subs.len(), 1);
+        let run = |inputs: Vec<JobInput>, p: Profile, out: &str, split: f64| {
+            let out = dir.join(out);
+            let job = start_job(JobSpec { inputs, profile: p, output: out.clone(), hw_encoder: None, hw_decode: None, threads: 0, split_minutes: split }, eframe::egui::Context::default());
+            while !job.state.lock().unwrap().finished {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let st = job.state.lock().unwrap().clone();
+            assert!(st.ok, "{}: {}\n{}", out.display(), st.error, st.log.join("\n"));
+            out
+        };
+        let inp = |sub: SubChoice, mark: &str| {
+            let mut i = input("x");
+            i.path = src.clone();
+            i.info = info.clone();
+            i.subtitle = sub;
+            i.edits.watermark = mark.into();
+            i
+        };
+        let remux = crate::profiles::library().into_iter().find(|p| p.is_remux() && p.ext == "mkv").unwrap();
+        let mut h264 = profile("MP4 – H.264");
+        h264.width = 0;
+        h264.height = 0;
+
+        // MP4 with a time code track and its own kind of subtitles, into MKV.
+        let out = run(vec![inp(SubChoice::None, "")], remux.clone(), "copy.mkv", 0.0);
+        let d = probe(&out);
+        assert!(d.has_video && d.audio.len() == 1 && d.subs.len() == 1, "{d:?}");
+        assert_eq!(d.subs[0].codec, "subrip");
+
+        // Burnt subtitles and a watermark really are in the picture.
+        let light = |p: &Path| {
+            let o = hidden_command(&ff).args(["-v", "error", "-ss", "2", "-i"]).arg(p).args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]).output().unwrap();
+            assert_eq!(o.stdout.len(), 320 * 240, "one picture");
+            o.stdout.iter().filter(|b| **b > 120).count()
+        };
+        assert_eq!(light(&src), 0);
+        for (n, sub, mark) in [("a.mp4", SubChoice::Burn(0), ""), ("b.mp4", SubChoice::External(srt.clone()), ""), ("c.mp4", SubChoice::None, "it's 100% \\ a:b, [c]; %{pts}")] {
+            let out = run(vec![inp(sub, mark)], h264.clone(), n, 0.0);
+            assert!(light(&out) > 30, "{n}: nothing was drawn");
+        }
+
+        // Parts of a split in a folder with a percent sign.
+        run(vec![inp(SubChoice::None, "")], h264.clone(), "50%d.mp4", 0.05);
+        assert!(first_part(&dir.join("50%d.mp4")).is_file());
+        assert_eq!(first_part(&dir.join("50%d.mp4")).file_name().unwrap(), "50%d_part00.mp4");
+        assert!(dir.join("50%d_part01.mp4").is_file());
+
+        // Joining by copying respects the trims.
+        let mut a = inp(SubChoice::None, "");
+        a.edits.trim_end = 2.0;
+        let mut b = inp(SubChoice::None, "");
+        b.edits.trim_start = 4.0;
+        let out = run(vec![a, b], remux, "joined.mkv", 0.0);
+        let d = probe(&out).duration;
+        assert!((3.8..4.4).contains(&d), "2 s + 2 s, got {d}");
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".reelforge")));
+    }
+
+    #[test]
+    fn a_turned_phone_video_has_its_real_size() {
+        let Some(ff) = ffmpeg_path() else { return };
+        let dir = crate::cut::test_dir("turned");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.mp4"), dir.join("b.mp4"));
+        assert!(hidden_command(&ff).args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x240:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p"]).arg(&a).status().unwrap().success());
+        assert!(hidden_command(&ff).args(["-v", "error", "-y", "-display_rotation", "90", "-i"]).arg(&a).args(["-c", "copy"]).arg(&b).status().unwrap().success());
+        let (a, b) = (probe(&a), probe(&b));
+        assert_eq!((a.width, a.height, b.width, b.height), (320, 240, 240, 320));
     }
 
     #[test]

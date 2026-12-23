@@ -124,9 +124,14 @@ fn is_text_sub_file(p: &Path) -> bool {
 pub fn mux_args(job: &MuxJob, name: &str) -> (Vec<String>, Vec<(String, String)>) {
     let mut a: Vec<String> = Vec::new();
     let mut files = Vec::new();
-    for inp in &job.inputs {
-        if inp.delay.abs() > 0.0005 {
-            a.extend(["-itsoffset".into(), format!("{:.3}", inp.delay)]);
+    for (i, inp) in job.inputs.iter().enumerate() {
+        // FFmpeg moves every file to its first time stamp. A track saved on its
+        // own that begins 1 s late must stay 1 s late when it is added again.
+        let own = inp.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let late = if i > 0 && !is_text_sub_file(&inp.path) && media::keeps_start(&own) { inp.details.start.max(0.0) } else { 0.0 };
+        let delay = inp.delay + late;
+        if delay.abs() > 0.0005 {
+            a.extend(["-itsoffset".into(), format!("{:.3}", delay)]);
         }
         if is_text_sub_file(&inp.path) {
             if let Some(enc) = crate::engine::subtitle_charenc(&inp.path) {
@@ -248,6 +253,9 @@ pub fn extract_name(dir: &Path, stem: &str, s: &Stream) -> PathBuf {
     if !s.title.is_empty() {
         n.push_str(&format!(" {}", crate::cut::safe_name(&s.title)));
     }
+    if s.kind == Kind::Audio && s.starts_at >= 0.05 && !media::keeps_start(ext) {
+        n.push_str(&format!(" (starts {:.2} s late)", s.starts_at));
+    }
     dir.join(format!("{}.{}", n, ext))
 }
 
@@ -258,7 +266,16 @@ pub fn plan_extract(path: &Path, d: &Details, streams: &[usize], chapters: bool,
     let mut steps = Vec::new();
     let mut finals = Vec::new();
     for s in d.streams.iter().filter(|s| streams.contains(&s.index)) {
-        let final_path = extract_name(out_dir, &stem, s);
+        let mut final_path = extract_name(out_dir, &stem, s);
+        // Two attachments may have the same name: keep both.
+        let mut n = 2;
+        while finals.iter().any(|(_, p): &(String, PathBuf)| ops_same(p, &final_path)) {
+            let first = extract_name(out_dir, &stem, s);
+            let name = first.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            let ext = first.extension().map(|x| format!(".{}", x.to_string_lossy())).unwrap_or_default();
+            final_path = first.with_file_name(format!("{} ({}){}", name, n, ext));
+            n += 1;
+        }
         let ext = final_path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
         let work = format!("t{:03}.{}", s.index, ext);
         let label = format!("Saving {} track {}", s.kind.label().to_lowercase(), s.index);
@@ -270,10 +287,39 @@ pub fn plan_extract(path: &Path, d: &Details, streams: &[usize], chapters: bool,
                 ..Default::default()
             }
         } else if s.cover {
-            Step { label, args: vec!["-i".into(), src.clone(), "-map".into(), format!("0:{}", s.index), "-c".into(), "copy".into(), "-frames:v".into(), "1".into(), "-f".into(), "image2".into(), format!("{{work}}/{}", work)], ..Default::default() }
+            Step {
+                label,
+                args: vec![
+                    "-i".into(),
+                    src.clone(),
+                    "-map".into(),
+                    format!("0:{}", s.index),
+                    "-c".into(),
+                    "copy".into(),
+                    "-frames:v".into(),
+                    "1".into(),
+                    "-f".into(),
+                    "image2".into(),
+                    format!("{{work}}/{}", work),
+                ],
+                ..Default::default()
+            }
         } else {
             let (_, conv) = media::extract_format(s);
-            let mut a = vec!["-i".into(), src.clone(), "-map".into(), format!("0:{}", s.index), "-c".into(), conv.unwrap_or("copy").to_string(), "-map_chapters".into(), "-1".into()];
+            // Times count from the start of the whole file, not of this track.
+            let mut a = vec![
+                "-copyts".to_string(),
+                "-itsoffset".into(),
+                format!("{:.6}", -d.start),
+                "-i".into(),
+                src.clone(),
+                "-map".into(),
+                format!("0:{}", s.index),
+                "-c".into(),
+                conv.unwrap_or("copy").to_string(),
+                "-map_chapters".into(),
+                "-1".into(),
+            ];
             if ext == "m4a" || ext == "mp4" {
                 a.extend(["-movflags".into(), "+faststart".into()]);
             }
@@ -287,11 +333,7 @@ pub fn plan_extract(path: &Path, d: &Details, streams: &[usize], chapters: bool,
         finals.push((work, final_path));
     }
     if chapters && !d.chapters.is_empty() {
-        steps.push(Step {
-            label: "Saving the chapters".into(),
-            args: vec!["-i".into(), src.clone(), "-f".into(), "ffmetadata".into(), "{work}/chapters.txt".into()],
-            ..Default::default()
-        });
+        steps.push(Step { label: "Saving the chapters".into(), args: vec!["-i".into(), src.clone(), "-f".into(), "ffmetadata".into(), "{work}/chapters.txt".into()], ..Default::default() });
         finals.push(("chapters.txt".into(), out_dir.join(format!("{} - chapters.txt", stem))));
     }
     if steps.is_empty() {
@@ -328,8 +370,8 @@ pub fn split_times(by: &SplitBy, d: &Details, idx: &PacketIndex) -> Vec<f64> {
         SplitBy::Chapters => d.chapters.iter().map(|c| c.start).collect(),
         SplitBy::Times(v) => v.clone(),
         SplitBy::Size(limit) if *limit > 0 => {
-            // About 2% of each part goes to the container itself.
-            let room = (*limit as f64 * 0.98) as u64;
+            // About 2% of each part, and some for its headers, goes to the container itself.
+            let room = (*limit as f64 * 0.98 - (*limit as f64 * 0.02).min(20_000.0)) as u64;
             let mut out = Vec::new();
             let mut part_start = 0u64;
             let mut last_fit: Option<(f64, u64)> = None;
@@ -362,14 +404,30 @@ pub fn split_times(by: &SplitBy, d: &Details, idx: &PacketIndex) -> Vec<f64> {
         }
         _ => vec![],
     };
+    if matches!(by, SplitBy::Size(_)) {
+        // Already keyframes; leaving one out would make a part too big.
+        return t;
+    }
     t.retain(|x| *x > 0.5 && *x < dur - 0.5);
     t.sort_by(f64::total_cmp);
     t.dedup_by(|a, b| (*a - *b).abs() < 0.5);
     t
 }
 
-/// Splits a file into numbered parts, without re-encoding.
-pub fn plan_split(path: &Path, d: &Details, times: &[f64], container: Container, out_dir: &Path, replace: bool) -> Result<(Op, Vec<String>), String> {
+/// The keyframes on which parts asked for at `times` really start (the next one
+/// after each time). Two times before the same keyframe make one part.
+pub fn land_on_keyframes(times: &[f64], keys: &[f64]) -> Vec<f64> {
+    if keys.is_empty() {
+        return times.to_vec();
+    }
+    let mut out: Vec<f64> = times.iter().filter_map(|t| keys.iter().copied().find(|k| *k >= *t - 0.001)).collect();
+    out.dedup();
+    out
+}
+
+/// Splits a file into numbered parts, without re-encoding. `keys` are its keyframes.
+pub fn plan_split(path: &Path, d: &Details, times: &[f64], keys: &[f64], container: Container, out_dir: &Path, replace: bool) -> Result<(Op, Vec<String>), String> {
+    let times = land_on_keyframes(times, keys);
     if times.is_empty() {
         return Err("Nothing to split: the file is shorter than one part".into());
     }
@@ -409,10 +467,18 @@ pub fn plan_split(path: &Path, d: &Details, times: &[f64], container: Container,
         Container::Mov => "mov",
         Container::Webm => "webm",
     };
-    let list: Vec<String> = times.iter().map(|t| format!("{:.3}", t)).collect();
+    // FFmpeg starts a part on the first keyframe at or after the time it is
+    // given, but its clock is a little off in some formats: ask well before.
+    let list: Vec<String> = times
+        .iter()
+        .map(|t| {
+            let gap = media::key_before(keys, *t).map(|k| (t - k) * 0.5).unwrap_or(0.002);
+            format!("{:.3}", (t - gap.min(0.3)).max(0.001))
+        })
+        .collect();
     a.extend(["-map_metadata".into(), "0".into(), "-map_chapters".into(), "-1".into(), "-f".into(), "segment".into(), "-segment_format".into(), fmt.into(), "-segment_times".into(), list.join(",")]);
     a.extend(["-reset_timestamps".into(), "1".into(), "-segment_start_number".into(), "1".into()]);
-    a.push(format!("{{work}}/part%03d.{}", container.ext()));
+    a.push(format!("{{work%}}/part%03d.{}", container.ext()));
     let op = Op {
         title: format!("Split {} into {} parts", stem, times.len() + 1),
         steps: vec![Step { label: "Splitting".into(), args: a, duration: d.duration, ..Default::default() }],
@@ -437,6 +503,8 @@ pub fn join_problems(files: &[(PathBuf, Details)]) -> Vec<String> {
     let mut out = Vec::new();
     let Some((first_path, first)) = files.first() else { return out };
     let sig = |d: &Details| -> Vec<(Kind, String)> { d.streams.iter().filter(|s| matches!(s.kind, Kind::Video | Kind::Audio) && !s.cover).map(|s| (s.kind, s.codec.clone())).collect() };
+    // FFmpeg pairs the tracks by their number.
+    let order = |d: &Details| -> Vec<(usize, Kind)> { d.streams.iter().filter(|s| matches!(s.kind, Kind::Video | Kind::Audio) && !s.cover).map(|s| (s.index, s.kind)).collect() };
     let base = sig(first);
     let fname = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for (p, d) in files.iter().skip(1) {
@@ -446,7 +514,25 @@ pub fn join_problems(files: &[(PathBuf, Details)]) -> Vec<String> {
             out.push(format!("{} has other tracks ({}) than {} ({})", fname(p), show(&s), fname(first_path), show(&base)));
             continue;
         }
+        let clash = d.streams.iter().any(|s| s.kind == Kind::Subtitle && first.streams.iter().any(|t| t.index == s.index && (t.kind != s.kind || t.codec != s.codec)));
+        if order(d) != order(first) || clash {
+            out.push(format!("{} has its tracks in another order than {} (give them the same order in “Tracks” first)", fname(p), fname(first_path)));
+            continue;
+        }
+        // These codecs keep their settings only in the file's header, which a
+        // joined file has just once.
+        if let Some((s, _)) = d
+            .streams
+            .iter()
+            .filter_map(|s| first.streams.iter().find(|t| t.index == s.index).map(|t| (s, t)))
+            .find(|(s, t)| matches!(s.codec.as_str(), "vorbis" | "theora" | "mpeg4" | "vc1" | "wmv3") && s.setup != t.setup)
+        {
+            out.push(format!("{} was made with other {} settings than {}", fname(p), s.codec, fname(first_path)));
+        }
         if let (Some(a), Some(b)) = (first.video(), d.video()) {
+            if a.rotation.rem_euclid(360) != b.rotation.rem_euclid(360) {
+                out.push(format!("{} is turned another way than {}", fname(p), fname(first_path)));
+            }
             if (a.width, a.height) != (b.width, b.height) {
                 out.push(format!("{} is {}×{}, {} is {}×{}", fname(p), b.width, b.height, fname(first_path), a.width, a.height));
             }
@@ -457,9 +543,9 @@ pub fn join_problems(files: &[(PathBuf, Details)]) -> Vec<String> {
                 out.push(format!("{} has {:.3} fps, {} has {:.3}", fname(p), b.fps, fname(first_path), a.fps));
             }
         }
-        let auds = |d: &Details| -> Vec<(u32, u32)> { d.streams.iter().filter(|s| s.kind == Kind::Audio).map(|s| (s.sample_rate, s.channels)).collect() };
+        let auds = |d: &Details| -> Vec<(u32, u32, String)> { d.streams.iter().filter(|s| s.kind == Kind::Audio).map(|s| (s.sample_rate, s.channels, s.profile.clone())).collect() };
         if auds(first) != auds(d) {
-            out.push(format!("{} has other sound settings (sample rate or channels) than {}", fname(p), fname(first_path)));
+            out.push(format!("{} has other sound settings (sample rate, channels or profile) than {}", fname(p), fname(first_path)));
         }
     }
     out
@@ -477,6 +563,25 @@ pub fn plan_join(files: &[(PathBuf, Details)], container: Container, output: &Pa
     if files.iter().any(|(p, _)| ops_same(p, output)) {
         return Err("The output cannot be one of the files it is made from".into());
     }
+    // HEVC made with different settings: each file's settings go in front of its
+    // keyframes first, or every file after the first would decode to garbage.
+    let hevc = |d: &Details| d.video().filter(|v| v.codec == "hevc").map(|v| v.setup.clone());
+    let own_settings = hevc(&files[0].1).is_some() && files.iter().any(|(_, d)| hevc(d) != hevc(&files[0].1));
+    let joins = |s: &Stream| matches!(s.kind, Kind::Video | Kind::Audio | Kind::Subtitle) && !s.cover;
+    let mut steps: Vec<Step> = Vec::new();
+    if own_settings {
+        for (i, (p, d)) in files.iter().enumerate() {
+            let mut args: Vec<String> = vec!["-copyts".into(), "-i".into(), p.to_string_lossy().to_string(), "-c".into(), "copy".into(), "-bsf:v".into(), crate::cut::in_band("hevc")];
+            for (n, s) in d.streams.iter().filter(|s| joins(s)).enumerate() {
+                args.extend(["-map".into(), format!("0:{}", s.index)]);
+                if s.codec == "mov_text" {
+                    args.extend([format!("-c:{}", n), "srt".into()]);
+                }
+            }
+            args.push(format!("{{work}}/in{:03}.mkv", i));
+            steps.push(Step { label: format!("Preparing {}", i + 1), args, duration: d.duration, ..Default::default() });
+        }
+    }
     // Each file lasts until the next one's picture follows its last picture
     // exactly (FFmpeg places a file by its earliest stream, which is not
     // always the picture).
@@ -484,11 +589,11 @@ pub fn plan_join(files: &[(PathBuf, Details)], container: Container, output: &Pa
         .iter()
         .enumerate()
         .map(|(i, (p, d))| {
-            let mut l = concat_line(p);
+            let mut l = if own_settings { format!("file 'in{:03}.mkv'\n", i) } else { concat_line(p) };
             if let Some((_, next)) = files.get(i + 1) {
                 if d.length > 0.0 && next.length > 0.0 {
-                    let end = d.video_start + d.length - d.start;
-                    let lead = (next.video_start - next.start).max(0.0);
+                    let end = d.video_start + d.length;
+                    let lead = next.video_start.max(0.0);
                     l.push_str(&format!("duration {:.6}\n", (end - lead).max(0.04)));
                 }
             }
@@ -499,20 +604,22 @@ pub fn plan_join(files: &[(PathBuf, Details)], container: Container, output: &Pa
     let mut notes = Vec::new();
     let mut a: Vec<String> = vec!["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), "{work}/list.txt".into()];
     let mut out_i = 0;
-    for s in &first.streams {
-        if !matches!(s.kind, Kind::Video | Kind::Audio | Kind::Subtitle) || s.cover {
-            continue;
-        }
+    for (n, s) in first.streams.iter().filter(|s| joins(s)).enumerate() {
+        // The prepared files hold only these tracks.
+        let from = if own_settings { n } else { s.index };
         match media::fit(container, s) {
             Fit::No(why) => {
                 notes.push(format!("{} track {} is left out: {}", s.kind.label(), s.index, why));
                 continue;
             }
             Fit::Convert { encoder, note } => {
-                a.extend(["-map".into(), format!("0:{}", s.index), format!("-c:{}", out_i), encoder.into()]);
+                a.extend(["-map".into(), format!("0:{}", from), format!("-c:{}", out_i), encoder.into()]);
                 notes.push(format!("{} track {}: {}", s.kind.label(), s.index, note));
             }
-            Fit::Copy => a.extend(["-map".into(), format!("0:{}", s.index), format!("-c:{}", out_i), "copy".into()]),
+            Fit::Copy => {
+                let c = if own_settings && s.codec == "mov_text" { "mov_text" } else { "copy" };
+                a.extend(["-map".into(), format!("0:{}", from), format!("-c:{}", out_i), c.into()]);
+            }
         }
         if matches!(container, Container::Mp4 | Container::Mov) && !s.title.is_empty() {
             a.extend([format!("-metadata:s:{}", out_i), format!("handler_name={}", s.title)]);
@@ -526,9 +633,10 @@ pub fn plan_join(files: &[(PathBuf, Details)], container: Container, output: &Pa
     let name = format!("joined.{}", container.ext());
     a.push(format!("{{work}}/{}", name));
     let total: f64 = files.iter().map(|(_, d)| d.duration).sum();
+    steps.push(Step { label: "Joining".into(), args: a, duration: total, files: vec![("list.txt".into(), list)], ..Default::default() });
     let op = Op {
         title: format!("Join {} files", files.len()),
-        steps: vec![Step { label: "Joining".into(), args: a, duration: total, files: vec![("list.txt".into(), list)], ..Default::default() }],
+        steps,
         finish: Finish::Files(vec![(name, output.to_path_buf())]),
         out_dir: output.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
         replace,
@@ -539,8 +647,8 @@ pub fn plan_join(files: &[(PathBuf, Details)], container: Container, output: &Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cut::tests::{decodes_cleanly, measure, sample};
     use crate::cut::test_dir;
+    use crate::cut::tests::{decodes_cleanly, measure, sample};
     use crate::ops::{run_now, OpStatus};
 
     fn fresh(name: &str) -> Option<(PathBuf, PathBuf)> {
@@ -569,7 +677,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut j = MuxJob { tracks: tracks_of(0, &d), inputs: vec![Input { path: "C:/v/a.mkv".into(), details: d, delay: 0.0 }], attach: vec![], chapters: Chapters::Remove, container: Container::Mp4, output: "C:/v/b.mp4".into() };
+        let mut j = MuxJob {
+            tracks: tracks_of(0, &d),
+            inputs: vec![Input { path: "C:/v/a.mkv".into(), details: d, delay: 0.0 }],
+            attach: vec![],
+            chapters: Chapters::Remove,
+            container: Container::Mp4,
+            output: "C:/v/b.mp4".into(),
+        };
         j.tracks[2].lang = "kur".into();
         j.tracks[2].title = "Kurdî".into();
         j.tracks[2].forced = true;
@@ -674,25 +789,35 @@ mod tests {
     #[test]
     fn split_points_follow_size_time_parts_and_chapters() {
         let d = Details { duration: 100.0, chapters: vec![Chapter { start: 0.0, end: 30.0, title: "a".into() }, Chapter { start: 30.0, end: 100.0, title: "b".into() }], ..Default::default() };
-        let idx = PacketIndex { keyframes: (0..10).map(|i| i as f64 * 10.0).collect(), bytes_before_key: (0..10).map(|i| i * 1000).collect(), total_bytes: 10_000, frames: vec![] };
+        let idx = PacketIndex {
+            ends: vec![],
+            open_gop: false,
+            keyframes: (0..10).map(|i| i as f64 * 10.0).collect(),
+            bytes_before_key: (0..10).map(|i| i * 1000).collect(),
+            total_bytes: 10_000,
+            frames: vec![],
+        };
         assert_eq!(split_times(&SplitBy::Duration(30.0), &d, &idx), vec![30.0, 60.0, 90.0]);
         assert_eq!(split_times(&SplitBy::Parts(4), &d, &idx), vec![25.0, 50.0, 75.0]);
         assert_eq!(split_times(&SplitBy::Chapters, &d, &idx), vec![30.0]);
         assert_eq!(split_times(&SplitBy::Times(vec![70.0, 10.0, 70.1]), &d, &idx), vec![10.0, 70.0]);
-        // 1000 bytes every 10 s; at most 3100 bytes (3038 after the 2% margin) per part.
-        assert_eq!(split_times(&SplitBy::Size(3100), &d, &idx), vec![30.0, 60.0, 90.0]);
+        // 1000 bytes every 10 s; at most 3200 bytes (3072 after the margin) per part.
+        assert_eq!(split_times(&SplitBy::Size(3200), &d, &idx), vec![30.0, 60.0, 90.0]);
         assert_eq!(split_times(&SplitBy::Size(20_000), &d, &idx), Vec::<f64>::new());
+        // Times land on the next keyframe; two before the same one make one part.
+        assert_eq!(land_on_keyframes(&[11.0, 13.0, 20.0, 95.0], &idx.keyframes), vec![20.0]);
+        assert_eq!(land_on_keyframes(&[11.0, 13.0], &[]), vec![11.0, 13.0]);
     }
 
     #[test]
     fn files_are_split_and_joined_back() {
         let Some((src, out)) = fresh("split") else { return };
         let d = media::inspect(&src);
-        let idx = media::scan_packets(&src, d.video().map(|v| v.index));
+        let idx = media::scan_packets(&src, d.video().map(|v| v.index), d.start);
         for c in [Container::Mkv, Container::Mp4] {
             let times = split_times(&SplitBy::Parts(3), &d, &idx);
             assert_eq!(times.len(), 2);
-            let (op, _notes) = plan_split(&src, &d, &times, c, &out, false).unwrap();
+            let (op, _notes) = plan_split(&src, &d, &times, &idx.keyframes, c, &out, false).unwrap();
             let st = run_now(&op);
             assert_eq!(st.status, OpStatus::Done, "{:?} {:?}", st.error, st.log);
             assert_eq!(st.outputs, split_outputs(&src, 3, c, &out));
@@ -718,7 +843,7 @@ mod tests {
         let limit = d.size / 3;
         let times = split_times(&SplitBy::Size(limit), &d, &idx);
         assert!(!times.is_empty());
-        let (op, _) = plan_split(&src, &d, &times, Container::Mkv, &out.join("by-size"), false).unwrap();
+        let (op, _) = plan_split(&src, &d, &times, &idx.keyframes, Container::Mkv, &out.join("by-size"), false).unwrap();
         let st = run_now(&op);
         assert_eq!(st.status, OpStatus::Done, "{:?}", st.log);
         for p in &st.outputs {
@@ -730,7 +855,10 @@ mod tests {
     #[test]
     fn files_that_do_not_match_are_not_joined_blindly() {
         let v = |w: u32, codec: &str| Details {
-            streams: vec![Stream { index: 0, kind: Kind::Video, codec: codec.into(), width: w, height: 720, ..Default::default() }, Stream { index: 1, kind: Kind::Audio, codec: "aac".into(), sample_rate: 48000, channels: 2, ..Default::default() }],
+            streams: vec![
+                Stream { index: 0, kind: Kind::Video, codec: codec.into(), width: w, height: 720, ..Default::default() },
+                Stream { index: 1, kind: Kind::Audio, codec: "aac".into(), sample_rate: 48000, channels: 2, ..Default::default() },
+            ],
             ..Default::default()
         };
         let files = vec![(PathBuf::from("a.mp4"), v(1280, "h264")), (PathBuf::from("b.mp4"), v(1920, "h264")), (PathBuf::from("c.mp4"), v(1280, "hevc"))];

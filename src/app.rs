@@ -159,6 +159,12 @@ pub struct App {
     ops: crate::ops::OpQueue,
     /// Jobs waiting for "replace or new name?".
     confirm: Option<jobs_view::Confirm>,
+    /// The window was asked to close while jobs run.
+    ask_close: bool,
+    close_anyway: bool,
+    /// Parts marked in Cut, per file, and the folder they are stored in.
+    memory: crate::memory::Memory,
+    memory_dir: Option<PathBuf>,
     /// The job whose log is open.
     op_log: Option<u64>,
     /// `--demo`: Cut and Tracks show the invented sample clip.
@@ -352,6 +358,8 @@ impl App {
         if start.demo && app.persist {
             // The demo never reads or changes the real settings.
             app.persist = false;
+            app.memory_dir = None;
+            app.memory = Default::default();
             app.settings = Settings::for_screenshot();
             app.apply_theme(&cc.egui_ctx);
         }
@@ -397,6 +405,7 @@ impl App {
     fn build(ctx: &egui::Context, screenshot: Option<PathBuf>, live: bool) -> Self {
         // Pictures for the documentation use neutral settings and never save them.
         let persist = live && screenshot.is_none();
+        let memory_dir = if persist { crate::settings::data_dir() } else { None };
         let settings = if persist { Settings::load() } else { Settings::for_screenshot() };
         let mut library = profiles::library();
         library.extend(settings.custom_profiles.iter().cloned());
@@ -457,6 +466,10 @@ impl App {
             tracks: tracks_view::TracksState::default(),
             ops: crate::ops::OpQueue::default(),
             confirm: None,
+            ask_close: false,
+            close_anyway: false,
+            memory: memory_dir.as_deref().map(crate::memory::Memory::load).unwrap_or_default(),
+            memory_dir,
             op_log: None,
             demo: false,
         };
@@ -707,7 +720,10 @@ impl App {
         let _ = std::fs::create_dir_all(&dir);
         let stem = t.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "output".into());
         let taken = |o: &Path| self.batch_outputs.iter().any(|b| same_path(b, o));
-        choose_output(&dir, &stem, &p.ext, &t.path, self.settings.exists, &|o| o.exists(), &taken)
+        // A split writes "name_part00", "name_part01"… instead of the name itself.
+        let split = t.split_minutes > 0.0;
+        let exists = |o: &Path| if split { engine::first_part(o).exists() } else { o.exists() };
+        choose_output(&dir, &stem, &p.ext, &t.path, self.settings.exists, &exists, &taken)
     }
 
     /// The files the Convert button works on.
@@ -999,7 +1015,7 @@ impl App {
     /// Keyboard: Esc closes the open window; in the file list ↑ ↓ move the
     /// selection, Delete removes, Enter edits, Ctrl+O adds files, Ctrl+A ticks all.
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.ask_close {
             return;
         }
         if self.workspace != Workspace::Convert && !(self.show_options || self.show_about || self.op_log.is_some() || self.show_picker || self.show_customize) {
@@ -2087,6 +2103,7 @@ impl App {
                     });
                     ui.add_space(8.0);
                     ui.checkbox(&mut s.open_folder_after, "Open the output folder when conversion finishes");
+                    ui.checkbox(&mut s.remember_parts, "Cut: remember the parts marked in each file").on_hover_text("Opening the file again brings them back. The list is kept on this PC only.");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label("Look:");
@@ -2841,6 +2858,7 @@ impl App {
             }
         }
         self.confirm_window(ctx);
+        self.closing_window(ctx);
         self.op_log_window(ctx);
 
         if self.show_picker {
@@ -2880,6 +2898,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cut_remember(true);
         self.ops.cancel_all();
         if let Some(mut p) = self.cut.playback.take() {
             p.stop();
@@ -2893,6 +2912,16 @@ impl eframe::App for App {
             j.cancel();
         }
         self.save_settings();
+        // The jobs remove their unfinished files when they stop: give them the
+        // moment they need, or those would stay behind.
+        let t0 = std::time::Instant::now();
+        let running = |a: &App| {
+            a.tasks.iter().filter_map(|t| t.job.as_ref()).chain(a.merge_job.as_ref().map(|m| &m.0)).any(|j| !j.state.lock().unwrap().finished)
+                || a.ops.entries.iter().any(|e| e.snapshot().status == crate::ops::OpStatus::Running)
+        };
+        while running(self) && t0.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 
@@ -3354,6 +3383,8 @@ mod tests {
             ..Default::default()
         };
         let idx = PacketIndex {
+            ends: vec![],
+            open_gop: false,
             frames: (0..1500).map(|i| i as f64 * 0.04).collect(),
             keyframes: (0..30).map(|i| i as f64 * 2.0).collect(),
             bytes_before_key: (0..30).map(|i| i * 1_000_000).collect(),
@@ -3450,6 +3481,58 @@ mod tests {
         assert_eq!((app.tasks[before].edits.trim_start, app.tasks[before].edits.trim_end), (2.48, 5.0));
     }
 
+    #[test]
+    fn marked_parts_come_back_with_the_file() {
+        let dir = crate::cut::test_dir("app-memory");
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = |app: &mut App, path: &str| {
+            let (d, idx) = film();
+            app.open_cut(PathBuf::from(path));
+            app.cut_loaded(PathBuf::from(path), d, video(), idx);
+        };
+        let (_ctx, mut app) = test_app(&[]);
+        app.memory_dir = Some(dir.clone());
+        open(&mut app, "C:/v/a.mkv");
+        app.cut.segs.add(2.0, 5.0, 60.0);
+        app.cut.segs.add(10.0, 12.0, 60.0);
+        app.cut.keep_mode = cut_view::KeepMode::Remove;
+        // Another file has none of them; closing stores them on disk.
+        open(&mut app, "C:/v/b.mkv");
+        assert!(app.cut.segs.list.is_empty());
+        app.cut.segs.add(1.0, 2.0, 60.0);
+        app.cut_remember(true);
+
+        let (_ctx, mut app) = test_app(&[]);
+        app.memory = crate::memory::Memory::load(&dir);
+        app.memory_dir = Some(dir.clone());
+        open(&mut app, "C:/v/a.mkv");
+        assert_eq!(app.cut.segs.list.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), vec![(2.0, 5.0), (10.0, 12.0)]);
+        assert!(app.cut.keep_mode == cut_view::KeepMode::Remove);
+        assert!(!app.cut.segs.undo(), "nothing to undo yet");
+        // Switched off: nothing comes back and nothing is stored.
+        app.settings.remember_parts = false;
+        open(&mut app, "C:/v/b.mkv");
+        assert!(app.cut.segs.list.is_empty());
+    }
+
+    #[test]
+    fn closing_asks_while_files_are_written() {
+        let (ctx, mut app) = test_app(&[]);
+        let close = |app: &mut App| {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+            let out = ctx.run(input, |ctx| app.ui(ctx));
+            out.viewport_output[&egui::ViewportId::ROOT].commands.clone()
+        };
+        assert!(!close(&mut app).contains(&egui::ViewportCommand::CancelClose), "nothing runs: just close");
+        app.ops.push(crate::ops::Op { title: "x".into(), steps: vec![], finish: crate::ops::Finish::Files(vec![]), out_dir: PathBuf::from("C:/v"), replace: false });
+        assert!(close(&mut app).contains(&egui::ViewportCommand::CancelClose));
+        assert!(app.ask_close);
+        app.close_anyway = true;
+        app.ask_close = false;
+        assert!(!close(&mut app).contains(&egui::ViewportCommand::CancelClose), "answered: close");
+    }
+
     /// The Tracks workspace: every tab, the job list and the "already
     /// exists" question draw in both looks.
     #[test]
@@ -3460,7 +3543,15 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         let (d, idx) = film();
         app.tracks_take(true, PathBuf::from("C:/v/فیلم.mkv"), d.clone());
-        app.tracks_take(false, PathBuf::from("C:/v/فیلم.en.srt"), crate::media::Details { ok: true, streams: vec![crate::media::Stream { index: 0, kind: crate::media::Kind::Subtitle, codec: "subrip".into(), ..Default::default() }], ..Default::default() });
+        app.tracks_take(
+            false,
+            PathBuf::from("C:/v/فیلم.en.srt"),
+            crate::media::Details {
+                ok: true,
+                streams: vec![crate::media::Stream { index: 0, kind: crate::media::Kind::Subtitle, codec: "subrip".into(), ..Default::default() }],
+                ..Default::default()
+            },
+        );
         assert_eq!(app.tracks.tracks.len(), 7);
         assert_eq!(app.tracks.tracks[6].lang, "en", "language from the file name");
         assert!(!app.tracks.tracks[6].default, "added tracks are never made default");
@@ -3490,7 +3581,7 @@ mod tests {
                     }
                 }
             }
-            app.confirm = Some(jobs_view::Confirm { ops: vec![op.clone()], existing: vec![PathBuf::from("C:/v/فیلم (tracks).mkv")], queued_clash: false });
+            app.confirm = Some(jobs_view::Confirm { notes: vec![], ops: vec![op.clone()], existing: vec![PathBuf::from("C:/v/فیلم (tracks).mkv")], queued_clash: false });
             frame(&ctx, &mut app, vec![]);
             app.op_log = app.ops.entries.first().map(|e| e.id);
             frame(&ctx, &mut app, vec![]);

@@ -132,7 +132,7 @@ impl OpQueue {
             .filter(|e| matches!(e.snapshot().status, OpStatus::Waiting | OpStatus::Running))
             .flat_map(|e| match &e.op.finish {
                 Finish::Files(f) => f.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
-                Finish::Parts { dir, stem, ext } => vec![dir.join(format!("{} - part 001.{}", stem, ext))],
+                Finish::Parts { dir, stem, ext } => (1..=100).map(|n| part_name(dir, stem, ext, n)).collect(),
             })
             .collect()
     }
@@ -189,12 +189,22 @@ pub fn part_name(dir: &Path, stem: &str, ext: &str, n: usize) -> PathBuf {
 
 fn fill(args: &[String], work: &Path) -> Vec<String> {
     let w = work.to_string_lossy();
-    args.iter().map(|a| a.replace("{work}", &w)).collect()
+    // `{work%}` in names FFmpeg numbers itself (`part%03d`): a `%` of the folder is doubled.
+    args.iter().map(|a| a.replace("{work}", &w).replace("{work%}", &w.replace('%', "%%"))).collect()
 }
 
 /// Runs FFmpeg once; true when it succeeded.
 #[allow(clippy::too_many_arguments)]
-fn run_ffmpeg(args: &[String], duration: f64, base: f32, weight: f32, state: &Arc<Mutex<OpState>>, cancel: &Arc<AtomicBool>, child_slot: &Arc<Mutex<Option<Child>>>, wake: &(impl Fn() + Send + Clone + 'static)) -> bool {
+fn run_ffmpeg(
+    args: &[String],
+    duration: f64,
+    base: f32,
+    weight: f32,
+    state: &Arc<Mutex<OpState>>,
+    cancel: &Arc<AtomicBool>,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+    wake: &(impl Fn() + Send + Clone + 'static),
+) -> bool {
     let Some(ff) = ffmpeg_path() else {
         state.lock().unwrap().error = "FFmpeg was not found. Put ffmpeg.exe next to ReelForge.exe or install it.".into();
         return false;
@@ -266,7 +276,7 @@ fn run_ffmpeg(args: &[String], duration: f64, base: f32, weight: f32, state: &Ar
 
 /// Runs a whole job (in the calling thread).
 pub fn run(op: &Op, state: &Arc<Mutex<OpState>>, cancel: &Arc<AtomicBool>, child: &Arc<Mutex<Option<Child>>>, wake: &(impl Fn() + Send + Clone + 'static)) {
-    let work = op.out_dir.join(format!(".reelforge-work-{}-{}", std::process::id(), WORK_NO.fetch_add(1, Ordering::SeqCst)));
+    let work = op.out_dir.join(work_name());
     let result = run_in(op, &work, state, cancel, child, wake);
     let _ = std::fs::remove_dir_all(&work);
     let mut st = state.lock().unwrap();
@@ -292,8 +302,7 @@ pub fn run(op: &Op, state: &Arc<Mutex<OpState>>, cancel: &Arc<AtomicBool>, child
 
 fn run_in(op: &Op, work: &Path, state: &Arc<Mutex<OpState>>, cancel: &Arc<AtomicBool>, child: &Arc<Mutex<Option<Child>>>, wake: &(impl Fn() + Send + Clone + 'static)) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(work).map_err(|e| format!("Cannot write to {}: {}", op.out_dir.display(), e))?;
-    #[cfg(windows)]
-    hide(work);
+    hide_folder(work);
     let total: f64 = op.steps.iter().map(|s| s.duration.max(0.05)).sum::<f64>().max(0.001);
     let mut base = 0f32;
     for (i, step) in op.steps.iter().enumerate() {
@@ -308,13 +317,20 @@ fn run_in(op: &Op, work: &Path, state: &Arc<Mutex<OpState>>, cancel: &Arc<Atomic
         }
         wake();
         for (name, body) in &step.files {
-            std::fs::write(work.join(name), body).map_err(|e| e.to_string())?;
+            // Whole paths in FFmpeg's file lists: names relative to the list go
+            // wrong in folders with a `#` or `?` in their name.
+            let dir = work.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+            std::fs::write(work.join(name), body.replace("{work}", &dir)).map_err(|e| e.to_string())?;
         }
         let weight = (step.duration.max(0.05) / total) as f32;
         let made = |n: &str| work.join(n).is_file();
         let mut ok = run_ffmpeg(&fill(&step.args, work), step.duration, base, weight, state, cancel, child, wake);
         if let Some(n) = &step.ok_if_made {
             ok = made(n);
+            if ok {
+                // FFmpeg complains when it has nothing left to do; the file is there.
+                state.lock().unwrap().error.clear();
+            }
         }
         if !ok && !cancel.load(Ordering::SeqCst) {
             if let Some(fb) = &step.fallback {
@@ -364,15 +380,38 @@ fn run_in(op: &Op, work: &Path, state: &Arc<Mutex<OpState>>, cancel: &Arc<Atomic
         if let Some(d) = to.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if to.exists() {
-            std::fs::remove_file(&to).map_err(|e| format!("Cannot replace {}: {}", to.display(), e))?;
-        }
-        if std::fs::rename(&from, &to).is_err() {
-            std::fs::copy(&from, &to).map_err(|e| format!("Cannot write {}: {}", to.display(), e))?;
-        }
+        put_in_place(&from, &to).map_err(|e| format!("Cannot write {}: {}", to.display(), e))?;
         done.push(to);
     }
     Ok(done)
+}
+
+/// Hides one of our own work folders.
+pub fn hide_folder(p: &Path) {
+    #[cfg(windows)]
+    hide(p);
+    #[cfg(not(windows))]
+    let _ = p;
+}
+
+/// Puts a finished file in its place. An older file of that name is replaced
+/// in one step, so it is never gone before the new one is there.
+pub fn put_in_place(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    // Another drive: copy next to the target first.
+    let near = to.with_file_name(format!(".reelforge-{}-{}", std::process::id(), WORK_NO.fetch_add(1, Ordering::SeqCst)));
+    let r = std::fs::copy(from, &near).and_then(|_| std::fs::rename(&near, to));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&near);
+    }
+    r
+}
+
+/// A new name for a work folder.
+pub fn work_name() -> String {
+    format!(".reelforge-work-{}-{}", std::process::id(), WORK_NO.fetch_add(1, Ordering::SeqCst))
 }
 
 #[cfg(windows)]
@@ -444,7 +483,12 @@ mod tests {
         let d = dir("ops-queue");
         let mk = |name: &str, secs: f64| Op {
             title: name.into(),
-            steps: vec![Step { label: "make".into(), args: vec!["-f".into(), "lavfi".into(), "-i".into(), format!("testsrc2=d={}", secs), "{work}/x.mkv".into()], duration: secs, ..Default::default() }],
+            steps: vec![Step {
+                label: "make".into(),
+                args: vec!["-f".into(), "lavfi".into(), "-i".into(), format!("testsrc2=d={}", secs), "{work}/x.mkv".into()],
+                duration: secs,
+                ..Default::default()
+            }],
             finish: Finish::Files(vec![("x.mkv".into(), d.join(format!("{}.mkv", name)))]),
             out_dir: d.clone(),
             replace: false,
