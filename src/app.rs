@@ -509,6 +509,8 @@ impl App {
             v.widgets.inactive.bg_fill = Color32::from_rgb(46, 51, 62);
             v.widgets.hovered.weak_bg_fill = Color32::from_rgb(60, 67, 82);
         } else {
+            // The chosen button is blue: its text has to be white to be read.
+            v.selection.stroke.color = Color32::WHITE;
             v.panel_fill = Color32::from_rgb(244, 246, 250);
             v.faint_bg_color = Color32::from_rgb(232, 236, 243);
         }

@@ -28,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Saving all attachments kept only one of two with the same name; big-endian and Blu-ray PCM sound could not be saved.
 - Undo after renaming a part went back one letter at a time; `Ctrl+Shift+Z` did not redo.
 - A damaged settings file was silently replaced by an empty one, losing your own profiles. It is now kept as `settings.json.damaged`.
+- In the light look, the chosen button was dark blue on blue and hard to read.
 - Opening another file in Tracks while one was still being read could mix up the two.
 
 ## [2.0.0] - 2026-12-21
